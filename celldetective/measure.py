@@ -510,6 +510,76 @@ def _apply_image_normalization(
                 img[:, :, ind] = np.nan
 
 
+def image_for_isotropic(
+    raw: np.ndarray,
+    corrected: np.ndarray,
+    label: np.ndarray,
+    normalisation_list: Optional[list],
+    channels,
+) -> np.ndarray:
+    """
+    Image to measure the isotropic intensities in, without the local corrections.
+
+    A local correction only rescales the pixels of the cells, each by its own background. A circle
+    or a ring also covers the pixels around them, and would mix the two scales. The other
+    corrections apply to the whole frame, and are kept.
+
+    Parameters
+    ----------
+    raw : ndarray
+        The image before the corrections, channels last.
+    corrected : ndarray
+        The image after them.
+    label : ndarray
+        Label image of the cells.
+    normalisation_list : list of dict or None
+        The corrections, as in :func:`measure_features`.
+    channels : list or array-like
+        Channel names matching the last axis of the images.
+
+    Returns
+    -------
+    ndarray
+        ``corrected`` itself without a local correction, else a copy where the channels corrected
+        locally only received their other corrections.
+    """
+    channels = list(channels)
+    corrections = [
+        norm for norm in normalisation_list or [] if norm["target_channel"] in channels
+    ]
+    local = {n["target_channel"] for n in corrections if n["correction_type"] == "local"}
+    if not local:
+        return corrected
+    image = corrected.copy()
+    for channel in local:
+        k = channels.index(channel)
+        image[:, :, k] = raw[:, :, k]
+    others = [
+        norm
+        for norm in corrections
+        if norm["target_channel"] in local and norm["correction_type"] != "local"
+    ]
+    _apply_image_normalization(image, label, others, channels)
+    return image
+
+
+def _measured_channel(column: str, channels, heads) -> Optional[str]:
+    """
+    Channel a column was measured in, the longest name on a tie, or None.
+
+    The channel takes the place of ``intensity`` in the name of a property, so ``heads`` can come
+    before it (``area_dark_intensity`` gives ``area_dark_<channel>``). It ends the name of a
+    Haralick feature.
+    """
+    owners = [
+        channel
+        for channel in channels
+        if any(f"{column}_".startswith(f"{head}{channel}_") for head in heads)
+        or (column.startswith("haralick_") and column.endswith(f"_{channel}"))
+    ]
+    return max(owners, key=len, default=None)
+
+
 def blank_skipped_channels(
     positions: pd.DataFrame, feature_table: pd.DataFrame, channels
 ) -> pd.DataFrame:
@@ -526,7 +596,7 @@ def blank_skipped_channels(
     feature_table : pandas.DataFrame
         The table of this frame from :func:`measure_features`.
     channels : list or array-like
-        Channel names. A column belongs to the longest name it starts with, so ``adhesion_mean``
+        Channel names. A column belongs to the longest name it holds, so ``adhesion_mean``
         is not taken from ``adhesion_channel_mean``.
 
     Returns
@@ -537,9 +607,20 @@ def blank_skipped_channels(
     skipped = feature_table.attrs.get("skipped_channels", [])
     if not skipped:
         return positions
+    # What comes before "intensity" in the custom measurements, e.g. "area_dark_".
+    heads = {""}
+    try:
+        import celldetective.extra_properties as extra_props
+
+        heads.update(
+            name.partition("intensity")[0]
+            for name, _ in getmembers(extra_props, isfunction)
+            if "intensity" in name
+        )
+    except Exception as e:
+        logger.error(f"The module extra_properties seems corrupted: {e}... Skip...")
     for column in positions.columns:
-        owners = [channel for channel in channels if str(column).startswith(f"{channel}_")]
-        if owners and max(owners, key=len) in skipped:
+        if _measured_channel(str(column), channels, heads) in skipped:
             positions[column] = np.nan
     return positions
 
@@ -582,6 +663,7 @@ def measure_features(
     radial_intensity: Optional[Any] = None,
     radial_channel: Optional[Any] = None,
     spot_detection: Optional[Dict[str, Any]] = None,
+    spot_image: Optional[np.ndarray] = None,
 ) -> pd.DataFrame:
     """
     Measure features within segmented regions of an image.
@@ -589,7 +671,8 @@ def measure_features(
     Parameters
     ----------
     img : ndarray
-            The input image as a NumPy array.
+            The input image as a NumPy array. A floating-point image is modified in place by
+            ``normalisation_list``.
     label : ndarray
             The segmentation labels corresponding to the image regions.
     features : list, optional
@@ -612,6 +695,9 @@ def measure_features(
             Deprecated/Unused parameter.
     spot_detection : dict, optional
             Options for spot detection.
+    spot_image : ndarray, optional
+            Image to detect the spots in, if not ``img``. The detection scales an integer image
+            by its type, so its threshold does not hold once ``img`` is converted to float.
 
     Returns
     -------
@@ -651,7 +737,9 @@ def measure_features(
                 raise ValueError("Mismatch between the provided channel names and the shape of the image")
 
         if spot_detection is not None:
-            df_spots = _run_spot_detection(img, label, spot_detection, channels)
+            df_spots = _run_spot_detection(
+                img if spot_image is None else spot_image, label, spot_detection, channels
+            )
 
         if normalisation_list:
             # A correction gives fractions and NaN, which an integer image cannot hold.
@@ -819,10 +907,12 @@ def measure_features(
     df_props["class_id"] = df_props["class_id"].astype(float)
 
     if normalisation_list and img is not None:
+        # Over the cells: a local correction leaves its NaN there, and the rest of the frame as is.
+        measured = label > 0 if np.any(label) else np.ones_like(label, dtype=bool)
         df_props.attrs["skipped_channels"] = [
             channel
             for k, channel in enumerate(channels)
-            if np.all(np.isnan(img[:, :, k]))
+            if np.all(np.isnan(img[:, :, k][measured]))
         ]
 
     return df_props
@@ -1303,20 +1393,21 @@ def local_normalisation(
         The locally normalized image.
     """
 
-    for index, cell in enumerate(np.unique(labels)):
+    backgrounds = dict(
+        zip(background_intensity["label"], background_intensity[measurement])
+    )
+    for cell in np.unique(labels):
         if cell == 0:
             continue
+        pixels = labels == cell
+        # A cell enclosed by others has no surroundings to measure: its background is unknown.
+        background = float(backgrounds.get(cell, np.nan))
         if operation == "subtract":
-            image[np.where(labels == cell)] = image[np.where(labels == cell)].astype(
-                float
-            ) - background_intensity[measurement][index - 1].astype(float)
+            image[pixels] = image[pixels].astype(float) - background
         elif operation == "divide":
-            background = background_intensity[measurement][index - 1].astype(float)
             # As the other corrections: the ratio means nothing without a positive background.
-            image[np.where(labels == cell)] = (
-                image[np.where(labels == cell)].astype(float) / background
-                if background > 0
-                else np.nan
+            image[pixels] = (
+                image[pixels].astype(float) / background if background > 0 else np.nan
             )
     if clip:
         image[image <= 0.0] = 0.0
@@ -1361,7 +1452,7 @@ def normalise_by_cell(
         The normalized image.
     """
 
-    if offset:
+    if offset and operation == "divide":
         image = image.astype(float) - offset
 
     try:

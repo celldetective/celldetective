@@ -6,6 +6,7 @@ import tifffile
 from scipy.ndimage import gaussian_filter
 
 from celldetective.preprocessing import register_single_stack, register_stacks
+from tests.preprocessing_helpers import illumination_field, write_config
 from celldetective.utils.registration import (
     downscale_frame,
     estimate_drift,
@@ -121,13 +122,7 @@ def _write_experiment(tmp_path, nbr_channels=2, blank_frames=()):
         movie_dir / "sample.tif", stack, imagej=True, metadata={"axes": "TCYX"}
     )
 
-    channels = "\n".join(f"Channel{c + 1} = {c}" for c in range(nbr_channels))
-    (exp_dir / "config.ini").write_text(
-        f"[MovieSettings]\nmovie_prefix = sample\nlen_movie = {len(DRIFTS)}\n"
-        f"shape_x = {FIELD}\nshape_y = {FIELD}\npxtoum = 1.0\nframetomin = 1.0\n"
-        "[Labels]\nconcentrations = 0\ncell_types = dummy\nantibodies = none\n"
-        f"pharmaceutical_agents = none\n[Channels]\n{channels}\n"
-    )
+    write_config(exp_dir, frames=len(DRIFTS), nbr_channels=nbr_channels, size=FIELD)
     return str(exp_dir) + os.sep, movie_dir
 
 
@@ -206,10 +201,7 @@ def _faint_drift_under_uneven_illumination():
     size = 256
     margin = 30
     texture = _texture(seed=3, size=size + 2 * margin) * 0.1
-    yy, xx = np.mgrid[:size, :size]
-    illumination = 100 + 400 * (
-        1 - 0.5 * ((yy - size / 2) ** 2 + (xx - size / 2) ** 2) / (size / 2) ** 2
-    )
+    illumination = illumination_field(size)
     rng = np.random.default_rng(1)
     drifts = range(0, 21, 2)
     frames = [

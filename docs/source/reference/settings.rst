@@ -417,6 +417,8 @@ Accessible via the **Preprocessing** module.
 **Local Correction**
 
 *   **Distance**: The radial distance (in pixels) from the cell mask boundary used to estimate local background.
+
+A local correction only rescales the pixels inside the cell masks. The isotropic measurements, which also cover the pixels around the cells, are made without it: only a model fit correction applies to them.
 *   **Model**: ``mean`` or ``median`` of intensity within the boundary band.
 
 **Channel Offset**

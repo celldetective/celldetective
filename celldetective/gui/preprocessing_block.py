@@ -23,7 +23,11 @@ from celldetective.gui.base.control_panel_block import ControlPanelBlock
 from celldetective.gui.base.styles import Styles
 from celldetective.gui.base.help_panel import HelpButton, open_help, open_help_menu
 from celldetective.gui.gui_utils import generic_message
-from celldetective.preprocessing import already_corrected_movies, first_step_outputs
+from celldetective.preprocessing import (
+    CORRECTED_PREFIX,
+    already_corrected_movies,
+    first_step_outputs,
+)
 from celldetective.gui.layouts import (
     BackgroundFitCorrectionLayout,
     BackgroundModelFreeCorrectionLayout,
@@ -205,18 +209,16 @@ class PreprocessingPanel(ControlPanelBlock, Styles):
 
         logger.info("Proceed with correction...")
 
-        if self.protocol_layout.protocols and not self.confirm_correcting_corrected_movies(
-            well_option, position_option
-        ):
-            logger.info("Preprocessing cancelled: the movies are already corrected.")
-            return None
-
         corrections = [
             protocol
             for protocol in self.protocol_layout.protocols
             if protocol["correction_type"] in CORRECTION_TITLES
         ]
         if not corrections:
+            return None
+
+        if not self.confirm_correcting_corrected_movies(well_option, position_option):
+            logger.info("Preprocessing cancelled: the movies are already corrected.")
             return None
 
         # The steps after the first read, position by position, what the first one writes. Known
@@ -227,21 +229,29 @@ class PreprocessingPanel(ControlPanelBlock, Styles):
 
         steps = []
         for k, correction_protocol in enumerate(corrections):
-            title = CORRECTION_TITLES[correction_protocol["correction_type"]]
+            correction_type = correction_protocol["correction_type"]
+            title = CORRECTION_TITLES[correction_type]
             logger.info(f"Step {k + 1}: {title}; {correction_protocol=}")
             step = {
                 "exp_dir": self.exp_dir,
                 "well_option": well_option,
                 "position_option": position_option,
-                # For the log after the first: source_stacks selects what the step reads.
-                "movie_prefix": "Corrected" if k > 0 else None,
-                "export_prefix": None if k > 0 else "Corrected",
+                "movie_prefix": None,
+                "export_prefix": CORRECTED_PREFIX,
                 "export": True,
                 "return_stacks": False,
-                "source_stacks": source_stacks if k > 0 else None,
+                "source_stacks": None,
                 "step_title": title,
             }
-            if correction_protocol["correction_type"] in ("model-free", "fit"):
+            if k > 0:
+                # Read and overwrite the output of the first step. The movie prefix is only for
+                # the log: source_stacks selects what the step reads.
+                step.update(
+                    movie_prefix=CORRECTED_PREFIX,
+                    export_prefix=None,
+                    source_stacks=source_stacks,
+                )
+            if correction_type in ("model-free", "fit"):
                 step["activation_protocol"] = [["gauss", 2], ["std", 4]]
             step.update(correction_protocol)
             steps.append(step)

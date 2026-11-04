@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - in an untracked phenotype table, a cell is selected by its ID and frame.
 
 ### Fixed
+- Local background correction at measurement time: a cell enclosed by others, with no
+  surroundings to measure, gets NaN instead of stopping the measurement. A frame where the
+  correction leaves every cell NaN no longer keeps the values of an earlier measurement,
+  in any column measured in that channel. A custom measurement gives NaN for such a cell
+  rather than measuring its neighbours.
+- A fit background correction at measurement time also applies to the isotropic intensities
+  of integer movies, where it was rounded or wrapped around.
+- The isotropic intensities are measured without the local background corrections, which only
+  rescale the pixels inside the cells: a circle or a ring mixed corrected and raw pixels.
 - Preprocessing:
   - a cancelled or failed correction no longer leaves a truncated `Corrected_`
     stack, nor loses the previous one: every stack is written through a temporary
@@ -59,7 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a threshold leaving no background pixel, which the fit answered with its
     starting values and the model-free correction with a stack of NaN; a well whose
     background could not be estimated, reported once the other wells are done;
-    an unknown operation or model;
+    an unknown operation or model; an offset above the fitted background over the whole
+    movie. In a list, the message says that the next steps were not run;
   - a measurement with a fit background correction skips a frame whose background
     cannot be fitted, with a warning naming the frame and channel, rather than dividing
     by the starting values of the fit. The intensities of that channel are NaN in
@@ -69,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ignored;
   - **Add correction** on the **Local** tab of the measurements, which did nothing;
   - a division by a fitted background that is not positive gives NaN there;
+  - the background fit leaves out the unknown (NaN) pixels of a frame, instead of failing;
   - `correct_background_model` uses its `activation_protocol`, which it logged but
     ignored;
   - the plane fit honours `downsample`, which it ignored;

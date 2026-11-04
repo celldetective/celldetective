@@ -1,16 +1,9 @@
 from multiprocessing import Process, Queue
-from typing import Optional, Dict, Any
+from typing import Any, Callable, Dict, Optional
 import time
 import os
-from pathlib import PurePath, Path
 from tifffile import imwrite
 from celldetective import get_logger
-from celldetective.utils.experiment import extract_experiment_channels
-from celldetective.utils.image_loaders import _get_img_num_per_channel
-from celldetective.utils.parsing import (
-    config_section_to_dict,
-    _extract_channel_indices_from_config,
-)
 
 logger = get_logger(__name__)
 
@@ -39,12 +32,9 @@ class _CorrectionStep:
         step_count: int = 1,
     ) -> None:
         self.queue = queue
-        for key, value in options.items():
-            setattr(self, key, value)
+        self.options = options
         self.step_index = step_index
         self.step_count = step_count
-        self.sum_done = 0
-        self.t0 = time.time()
 
     def _label(self, text: str) -> str:
         """Prefix a message with the step, in a list of corrections."""
@@ -54,7 +44,17 @@ class _CorrectionStep:
 
     def _overall_progress(self, fraction: float) -> float:
         """Percentage of the whole list, given the fraction of this step that is done."""
-        return (self.step_index + min(fraction, 1)) / self.step_count * 100
+        return (self.step_index + fraction) / self.step_count * 100
+
+    def _correction(self) -> Callable:
+        """The function that applies the correction."""
+        from celldetective import preprocessing
+
+        return {
+            "model-free": preprocessing.correct_background_model_free,
+            "offset": preprocessing.correct_channel_offset,
+            "registration": preprocessing.register_stacks,
+        }.get(self.options.get("correction_type"), preprocessing.correct_background_model)
 
     def run(self) -> bool:
         """
@@ -67,45 +67,20 @@ class _CorrectionStep:
         """
         logger.info("Start background correction process...")
 
-        try:
-            # Load config to get movie length for progress estimation
-            self.config = PurePath(self.exp_dir, Path("config.ini"))
-            self.len_movie = int(
-                config_section_to_dict(self.config, "MovieSettings")["len_movie"]
-            )
-            self.nbr_channels = len(extract_experiment_channels(self.exp_dir)[0])
-            channel_indices = _extract_channel_indices_from_config(
-                self.config, [self.target_channel]
-            )
-            self.img_num_channels = _get_img_num_per_channel(
-                channel_indices, int(self.len_movie), self.nbr_channels
-            )
-
-            logger.info("Process initialized.")
-
-        except Exception as e:
-            logger.error(f"Error initializing process: {e}")
-            self.queue.put("error")
-            return False
-
         if self.step_count > 1:
             self.queue.put(
                 {
-                    "status": self._label(getattr(self, "step_title", "Correcting...")),
+                    "status": self._label(self.options.get("step_title", "Correcting...")),
                     "well_progress": self._overall_progress(0),
+                    # Those of the previous step are full.
+                    "pos_progress": 0,
+                    "frame_progress": 0,
                 }
             )
-
-        export = getattr(self, "export", False)
-        return_stacks = getattr(self, "return_stacks", True)
-        movie_prefix = getattr(self, "movie_prefix", None)
-        export_prefix = getattr(self, "export_prefix", "Corrected")
-        correction_type = getattr(self, "correction_type", "model")
 
         # Timestamps for estimation
         self.t0_well = time.time()
         self.t0_pos = time.time()  # resets per well
-        self.count_pos = 0  # pos processed in current well
 
         def progress_callback(**kwargs):
             """
@@ -156,11 +131,8 @@ class _CorrectionStep:
 
                 # Reset pos timer for new well
                 self.t0_pos = current_time
-                self.count_pos = 0
 
             elif level == "position":
-
-                self.count_pos = iteration
 
                 current_stage = getattr(self, "current_stage", None)
                 reset_timer = False
@@ -217,99 +189,44 @@ class _CorrectionStep:
                 self.queue.put(data)
 
         try:
-            common = dict(
-                well_option=self.well_option,
-                position_option=self.position_option,
-                target_channel=self.target_channel,
-                export=export,
-                return_stacks=return_stacks,
+            # The correction owns the defaults of the options left out, but for return_stacks:
+            # a preview reads the stack.
+            exp_dir = self.options["exp_dir"]
+            options = {
+                "return_stacks": True,
+                **{
+                    key: value
+                    for key, value in self.options.items()
+                    if key not in ("exp_dir", "correction_type", "step_title")
+                },
+            }
+            corrected_stacks = self._correction()(
+                exp_dir,
+                **options,
                 show_progress_per_well=False,
                 show_progress_per_pos=False,
-                movie_prefix=movie_prefix,
-                export_prefix=export_prefix,
-                source_stacks=getattr(self, "source_stacks", None),
                 progress_callback=progress_callback,
             )
-            if correction_type == "model-free":
-                from celldetective.preprocessing import correct_background_model_free
 
-                corrected_stacks = correct_background_model_free(
-                    self.exp_dir,
-                    mode=getattr(self, "mode", "timeseries"),
-                    threshold_on_std=self.threshold_on_std,
-                    frame_range=getattr(self, "frame_range", [0, 5]),
-                    optimize_option=getattr(self, "optimize_option", False),
-                    opt_coef_range=getattr(self, "opt_coef_range", [0.95, 1.05]),
-                    opt_radius=getattr(self, "opt_radius", None),
-                    operation=self.operation,
-                    clip=self.clip,
-                    offset=getattr(self, "offset", None),
-                    fix_nan=getattr(self, "fix_nan", False),
-                    activation_protocol=self.activation_protocol,
-                    **common,
-                    subset_indices=getattr(self, "subset_indices", None),
-                    preview_frames=getattr(self, "preview_frames", None),
-                )
-            elif correction_type == "offset":
-                from celldetective.preprocessing import correct_channel_offset
-
-                corrected_stacks = correct_channel_offset(
-                    self.exp_dir,
-                    **common,
-                    correction_horizontal=getattr(self, "correction_horizontal", 0),
-                    correction_vertical=getattr(self, "correction_vertical", 0),
-                    **self.kwargs if hasattr(self, "kwargs") else {},
-                )
-            elif correction_type == "registration":
-                from celldetective.preprocessing import register_stacks
-
-                corrected_stacks = register_stacks(
-                    self.exp_dir,
-                    **common,
-                    # register_stacks owns the defaults of the options left out.
-                    **{
-                        key: getattr(self, key)
-                        for key in (
-                            "radius",
-                            "tukey_alpha",
-                            "upsample_factor",
-                            "reference",
-                            "downscale",
-                            "highpass_sigma",
-                        )
-                        if hasattr(self, key)
-                    },
-                )
-            else:
-                from celldetective.preprocessing import correct_background_model
-
-                corrected_stacks = correct_background_model(
-                    self.exp_dir,
-                    model=self.model,
-                    threshold_on_std=self.threshold_on_std,
-                    operation=self.operation,
-                    clip=self.clip,
-                    activation_protocol=self.activation_protocol,
-                    **common,
-                    downsample=getattr(self, "downsample", 10),
-                    subset_indices=getattr(self, "subset_indices", None),
-                    offset=getattr(self, "offset", None),
-                )
-
-            if return_stacks and corrected_stacks and len(corrected_stacks) > 0:
+            if corrected_stacks:
                 # Handed to the preview through a file: the progress window reads no result.
-                temp_path = os.path.join(self.exp_dir, "temp_corrected_stack.tif")
+                temp_path = os.path.join(exp_dir, "temp_corrected_stack.tif")
                 try:
                     imwrite(temp_path, corrected_stacks[0])
                     logger.info(f"Saved temp stack to {temp_path}")
                 except Exception as temp_e:
                     logger.error(f"Failed to save temp stack: {temp_e}")
 
-            self.queue.put({"well_progress": self._overall_progress(1)})
-
         except Exception as e:
             logger.error(f"Error in background correction process: {e}")
-            self.queue.put({"status": "error", "message": str(e)})
+            message = self._label(str(e))
+            if self.step_index + 1 < self.step_count:
+                # The stacks written so far look complete, those of the other wells included.
+                message += (
+                    "\n\nThe next steps were not run on any position: the corrected stacks "
+                    "already written lack them."
+                )
+            self.queue.put({"status": "error", "message": message})
             return False
 
         return True

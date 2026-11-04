@@ -4,16 +4,25 @@ import numpy as np
 import tifffile
 
 FIELD = 64
+QUIET = dict(show_progress_per_well=False, show_progress_per_pos=False)
 
 
-def write_config(experiment_dir, prefix="sample", frames=3):
-    """Write the ``config.ini`` of a one-channel experiment."""
+def write_config(experiment_dir, prefix="sample", frames=3, nbr_channels=1, size=FIELD):
+    """Write the ``config.ini`` of an experiment with channels ``Channel1``, ``Channel2``..."""
+    channels = "\n".join(f"Channel{c + 1} = {c}" for c in range(nbr_channels))
     (experiment_dir / "config.ini").write_text(
         f"[MovieSettings]\nmovie_prefix = {prefix}\nlen_movie = {frames}\n"
-        f"shape_x = {FIELD}\nshape_y = {FIELD}\npxtoum = 1.0\nframetomin = 1.0\n"
+        f"shape_x = {size}\nshape_y = {size}\npxtoum = 1.0\nframetomin = 1.0\n"
         "[Labels]\nconcentrations = 0\ncell_types = dummy\nantibodies = none\n"
-        "pharmaceutical_agents = none\n[Channels]\nChannel1 = 0\n"
+        f"pharmaceutical_agents = none\n[Channels]\n{channels}\n"
     )
+
+
+def illumination_field(size):
+    """An illumination paraboloid, from 500 at the centre down to 100 in the corners."""
+    yy, xx = np.mgrid[:size, :size]
+    r2 = ((yy - size / 2) ** 2 + (xx - size / 2) ** 2) / (size / 2) ** 2
+    return 100 + 400 * (1 - 0.5 * r2)
 
 
 def write_movie(path, stack):
