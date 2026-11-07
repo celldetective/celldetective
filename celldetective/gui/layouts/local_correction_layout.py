@@ -112,8 +112,24 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
             )
             self.viewer.show()
 
-    def generate_instructions(self):
-        """Generate the instructions dictionary."""
+    def generate_instructions(self) -> bool:
+        """
+        Generate the instructions dictionary.
+
+        Returns
+        -------
+        bool
+            False if the distance or offset is invalid, in which case a warning is shown.
+        """
+
+        # None once the field warned it is invalid.
+        distance = self.threshold_le.get_threshold()
+        if distance is None:
+            return False
+
+        valid_offset, offset = self.camera_offset_le.value_or_warn()
+        if not valid_offset:
+            return False
 
         if self.operation_layout.subtract_btn.isChecked():
             operation = "subtract"
@@ -133,7 +149,9 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
             "target_channel": self.channels_cb.currentText(),
             "correction_type": "local",
             "model": self.models_cb.currentText(),
-            "distance": int(self.threshold_le.get_threshold()),
+            "distance": int(distance),
             "operation": operation,
             "clip": clip,
+            "offset": offset,
         }
+        return True

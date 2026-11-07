@@ -93,8 +93,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wandering effectors dock to the targets they bump into, so that contacts
   happen by chance alone. The demo notebook gains a third part that tells
   blind, attracted and late-recruited effectors apart from the images.
+- The fit and local background corrections take the camera black level, as the
+  model-free correction does: a division gives `(image - offset) / (background - offset)`,
+  and a subtraction is unchanged, so the field is only available for a division, or for
+  a model-free correction optimized for each frame. The offset defaults to 0 in the
+  interface, and also applies to a fit correction at measurement time. A local division by a background that
+  is not positive gives NaN.
 
 ### Changed
+- A list of preprocessing corrections runs in one progress window, as the process
+  panel does, instead of one per correction. The status names the step, and the top
+  bar shows the progress over the whole list.
+- Stack registration flattens the registration channel before the correlation, by
+  subtracting a Gaussian blur of 20 pixels. Uneven illumination, fixed to the camera,
+  made it underestimate the drift of faint structures. The shifts of existing workflows
+  can change slightly: set **Flatten** to `0` for the previous estimate. It adds to
+  the time per frame, about 0.75 s at 2048 px without downscaling.
 - The initial contrast of the image viewers, the signal and pair annotators and
   napari leaves out a border of 5% of the frame on each side, where
   registration leaves zeros that dragged the lower bound (and the slider range)
@@ -110,6 +124,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   distance on the outer side, from -30 to 0 px; it used to be the two-sided
   range of the contour measurements, which started inside the cells, and only
   the reference population was drawn.
+- The event, interaction and phenotype annotators share one implementation of
+  their movie controls, annotation options, new class dialog, export and save
+  log, and the stack viewers share their frame reading, label lookup and line
+  profile, so a fix in one window now reaches the others. Along the way:
+  - the event annotator lists numeric signals only;
+  - in an untracked phenotype table, a cell is selected by its ID and frame.
 
 ### Fixed
 - Computing neighborhoods over several wells or positions runs in one
@@ -134,6 +154,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `..._self_contact_2_px`, and could not be found back.
 - Computing a neighborhood again without clearing the previous ones replaces
   it instead of writing its columns a second time under the same names.
+- Local background correction at measurement time: a cell enclosed by others, with no
+  surroundings to measure, gets NaN instead of stopping the measurement. A frame where the
+  correction leaves every cell NaN no longer keeps the values of an earlier measurement.
+- Preprocessing:
+  - a cancelled or failed correction no longer leaves a truncated `Corrected_`
+    stack, nor loses the previous one: every stack is written through a temporary
+    file. A cancelled correction can leave this `.tif.tmp` file in the movie folder:
+    no movie prefix selects it, and it can be deleted;
+  - Submit warns before correcting a stack that a previous correction wrote, as
+    an empty movie prefix or the prefix `Corrected_` selects on a re-run, and shows
+    the name of the new stack. The correction runs only if accepted;
+  - the steps after the first read, position by position, the stack the first step
+    wrote, rather than any stack starting with `Corrected`. A model-free step of a
+    chain estimates its background once per well from all its positions, reading the
+    movie of a position the first step did not process, with a warning;
+  - wells with different numbers of positions: applying to all positions reaches
+    every position of every well, instead of raising an error or leaving positions
+    out silently;
+  - errors now stop the correction with a message, where they looked like success:
+    a threshold leaving no background pixel, which the fit answered with its
+    starting values and the model-free correction with a stack of NaN; a well whose
+    background could not be estimated, reported once the other wells are done;
+    an unknown operation or model;
+  - a measurement with a fit background correction skips a frame whose background
+    cannot be fitted, with a warning naming the frame and channel, rather than dividing
+    by the starting values of the fit. The intensities of that channel are NaN in
+    that frame, including over the values of an earlier measurement, and the cells keep
+    their rows and their other measurements;
+  - a measurement with a fit background correction uses its **Downsample**, which it
+    ignored;
+  - **Add correction** on the **Local** tab of the measurements, which did nothing;
+  - a division by a fitted background that is not positive gives NaN there;
+  - `correct_background_model` uses its `activation_protocol`, which it logged but
+    ignored;
+  - the plane fit honours `downsample`, which it ignored;
+  - `register_stacks` writes its shifts and log only when exporting, and the shifts
+    only once the stack is written.
+- `get_position_movie_path` picks the same movie on every file system when several
+  match the prefix: the first one by name.
+- Event annotator: creating a new event class crashed (`AttributeError`).
+- Annotators (event, interaction, phenotype):
+  - submitting a cell whose class the options do not show (NaN) marked it for
+    deletion. It now changes nothing;
+  - the option of the previous cell stayed checked, and was applied when
+    submitting a cell whose class the options do not show;
+  - cancelling left the *correct* button enabled, sometimes on *submit*, which
+    then applied to the cell annotated before;
+  - rewriting an existing event class kept its old status column. The status
+    is now derived from the new class;
+  - deleting an event class left its time column behind;
+  - resuming the movie after browsing frames while paused jumped back to the
+    frame where it had paused;
+  - without trajectories, the windows were built on an already closed window.
+    The phenotype annotator is no longer shown then, and closing it stops the
+    frame loader of its viewer.
+- Interaction (pair event) annotator:
+  - `.pkl` tables could not be read;
+  - the log scale option crashed;
+  - the first and last frame buttons disabled themselves after one use;
+  - pair lines piled up on the plot frame after frame, and the line skipped
+    the first frame of the reference cell;
+  - the *Delete* and *N* shortcuts were never enabled;
+  - after an annotation, moving to the next neighbor took two clicks;
+  - a new pair event class was not selected, so the annotations went to the
+    class shown before;
+  - an invalid event time raised an error instead of falling back to *else*,
+    as in the event annotator.
+- Viewers:
+  - the spot detection viewer ran the detection twice per click on *Set*;
+  - the channel offset viewer loaded the stack twice;
+  - viewers opened on a position without label images failed while being
+    built (the spot detection viewer with an `IndexError`). They now close
+    cleanly.
+- A cell of class 2 (the event happened before the acquisition) has a status
+  of 1 from its first frame. Signal detection wrote a status of 2, and the
+  event annotator wrote 0 when it rebuilt the status column. Tables already
+  classified keep their status until the events are detected or annotated
+  again.
+- Shifting event times in the interactive signal viewer rebuilt the status
+  from the time alone, so a cell without an event (time -1) got a status of 1
+  throughout. The status now follows the class as everywhere else.
+- Collapsing trajectories by status failed with recent pandas versions.
+- Rows added by trajectory extrapolation or gap interpolation had no
+  first-detection status, so the event annotator showed them with an empty
+  status before the first detection.
+- A two-population neighborhood with a 2 px distance (or a 2 px contact border)
+  lost its distance from its column names: renaming the `_2_` population marker
+  replaced every `_2_`, so `neighborhood_2_circle_2_px` became
+  `neighborhood_(targets-effectors)_circle_(targets-effectors)_px`, and the
+  neighborhood could not be found again by the pair tables, plots and
+  annotators. Tables already computed with a 2 px distance keep the wrong names
+  until the neighborhood is computed again.
 
 ### Documentation
 - A new guide, *How to relate contacts and other quantities to an event with a

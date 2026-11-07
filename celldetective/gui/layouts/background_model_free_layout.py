@@ -30,7 +30,7 @@ from celldetective.gui.base.components import (
 )
 from celldetective.gui.base.styles import Styles
 from celldetective.gui.gui_utils import (
-    NumberLineEdit,
+    CameraOffsetLineEdit,
     QuickSliderLayout,
     RadiusLineEdit,
     ThresholdLineEdit,
@@ -247,15 +247,15 @@ class BackgroundModelFreeCorrectionLayout(QGridLayout, Styles):
 
         offset_layout = QHBoxLayout()
         offset_layout.addWidget(QLabel("Offset: "), 25)
-        self.camera_offset_le = NumberLineEdit(
-            "0", invalid="The offset must be a number, or empty."
-        )
-        self.camera_offset_le.setPlaceholderText("camera black level")
+        self.camera_offset_le = CameraOffsetLineEdit()
         offset_layout.addWidget(self.camera_offset_le, 75)
         self.addLayout(offset_layout, 8, 0, 1, 3)
 
         self.operation_layout = OperationLayout()
         self.addLayout(self.operation_layout, 9, 0, 1, 3)
+        self.operation_layout.divide_btn.toggled.connect(self.activate_offset)
+        self.regress_cb.toggled.connect(self.activate_offset)
+        self.activate_offset()
 
         self.addWidget(self.interpolate_check, 10, 0, 1, 1)
 
@@ -477,6 +477,13 @@ class BackgroundModelFreeCorrectionLayout(QGridLayout, Styles):
         elif self.tiles_rb.isChecked():
             for wg in self.time_range_options:
                 wg.setEnabled(False)
+
+    def activate_offset(self):
+        """Enable the offset if it matters: a subtraction only cancels it with no coefficient."""
+
+        self.camera_offset_le.setEnabled(
+            self.operation_layout.divide_btn.isChecked() or self.regress_cb.isChecked()
+        )
 
     def activate_coef_options(self):
         """Enable or disable coefficient options based on regression checkbox."""

@@ -141,36 +141,9 @@ class CellEdgeVisualizer(StackVisualizer):
         super().closeEvent(event)
 
     def load_labels(self):
-        """Load the cell labels."""
-        # Load the cell labels
-
-        if self.labels is not None:
-            self.labels = self.check_labels(self.labels)
-            self.label_mode = "direct"
-            self.label_map = None
-            self.init_label = self.labels[self.mid_time, :, :]
-        else:
-            self.label_mode = "virtual"
-            self.check_virtual_stack()
-            self.locate_labels_virtual()
-
+        """Load the cell labels and their edges."""
+        super().load_labels()
         self.compute_edge_labels()
-
-    def locate_labels_virtual(self):
-        """Locate virtual labels."""
-        # Locate virtual labels
-
-        self.mask_paths = self.find_label_paths(self.cell_type)
-        self.label_map = self.map_label_paths(self.mask_paths)
-
-        current_frame = self.frame_slider.value()
-        if current_frame in self.label_map:
-            self.init_label = imread(self.label_map[current_frame])
-        else:
-            if hasattr(self, "init_frame"):
-                self.init_label = np.zeros_like(self.init_frame)
-            else:
-                self.init_label = imread(self.mask_paths[0])
 
     @staticmethod
     def map_label_paths(paths) -> dict:
@@ -362,7 +335,16 @@ class CellEdgeVisualizer(StackVisualizer):
             self.sdf_cache.move_to_end(value)
         else:
             # Cache Miss: Load Label
-            self.init_label = self.read_labels(value, self.labels, self.label_map)
+            if self.label_mode == "virtual":
+                try:
+                    self.init_label = self.read_label(value)
+                except Exception:
+                    self.init_label = np.zeros_like(self.init_frame)
+            elif self.label_mode == "direct":
+                if value < len(self.labels):
+                    self.init_label = self.labels[value, :, :]
+                else:
+                    self.init_label = np.zeros_like(self.init_frame)
 
             # Compute SDFs
             self.update_sdf()

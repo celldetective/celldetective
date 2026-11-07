@@ -50,7 +50,7 @@ from celldetective.utils.data_cleaning import (
     remove_trajectory_measurements,
 )
 from celldetective.utils.image_cleaning import interpolate_nan
-from celldetective.preprocessing import field_correction
+from celldetective.preprocessing import UnfittableBackgroundError, field_correction
 from celldetective.log_manager import get_logger
 import pandas as pd
 
@@ -448,8 +448,13 @@ def _apply_image_normalization(
     label: np.ndarray,
     normalisation_list: list,
     channels,
+    frame: Optional[int] = None,
 ) -> None:
     """Apply per-channel background correction in-place.
+
+    A frame whose background cannot be fitted is skipped for that channel with a warning: the
+    channel is set to NaN, so that its intensities are missing rather than uncorrected, and the
+    cells keep their rows and their other measurements.
 
     Parameters
     ----------
@@ -462,6 +467,8 @@ def _apply_image_normalization(
         'target_channel', 'correction_type', and model/distance/clip params.
     channels : list or array-like
         Channel names matching the last axis of *img*.
+    frame : int, optional
+        Frame being measured, named in the warning of a skipped correction.
     """
     channels_list = list(channels) if not isinstance(channels, list) else channels
     for norm in normalisation_list:
@@ -470,6 +477,9 @@ def _apply_image_normalization(
             logger.warning(f"Normalization target '{target}' not found in channels.")
             continue
         ind = channels_list.index(target)
+        if np.all(np.isnan(img[:, :, ind])):
+            # An earlier correction of this list skipped the channel in this frame.
+            continue
         if norm["correction_type"] == "local":
             img[:, :, ind] = normalise_by_cell(
                 img[:, :, ind].copy(),
@@ -478,15 +488,60 @@ def _apply_image_normalization(
                 model=norm["model"],
                 operation=norm["operation"],
                 clip=norm["clip"],
+                offset=norm.get("offset"),
             )
         else:
-            img[:, :, ind] = field_correction(
-                img[:, :, ind].copy(),
-                threshold=norm["threshold_on_std"],
-                operation=norm["operation"],
-                model=norm["model"],
-                clip=norm["clip"],
-            )
+            try:
+                img[:, :, ind] = field_correction(
+                    img[:, :, ind].copy(),
+                    threshold=norm["threshold_on_std"],
+                    operation=norm["operation"],
+                    model=norm["model"],
+                    clip=norm["clip"],
+                    offset=norm.get("offset"),
+                    downsample=norm.get("downsample", 10),
+                )
+            except UnfittableBackgroundError as e:
+                where = "this frame" if frame is None else f"frame {frame}"
+                logger.warning(
+                    f"Background correction skipped for {where}, channel '{target}': {e} "
+                    "The intensities of this channel are NaN in this frame."
+                )
+                img[:, :, ind] = np.nan
+
+
+def blank_skipped_channels(
+    positions: pd.DataFrame, feature_table: pd.DataFrame, channels
+) -> pd.DataFrame:
+    """
+    Clear what an earlier measurement left in the channels this frame skipped.
+
+    All-NaN columns are dropped from the table of a frame, so a merge with the positions would
+    otherwise keep the earlier values of a channel whose correction was skipped.
+
+    Parameters
+    ----------
+    positions : pandas.DataFrame
+        The rows of this frame in the table of the position. Modified in place.
+    feature_table : pandas.DataFrame
+        The table of this frame from :func:`measure_features`.
+    channels : list or array-like
+        Channel names. A column belongs to the longest name it starts with, so ``adhesion_mean``
+        is not taken from ``adhesion_channel_mean``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The positions, with the columns of the skipped channels set to NaN.
+    """
+    skipped = feature_table.attrs.get("skipped_channels", [])
+    if not skipped:
+        return positions
+    for column in positions.columns:
+        owners = [channel for channel in channels if str(column).startswith(f"{channel}_")]
+        if owners and max(owners, key=len) in skipped:
+            positions[column] = np.nan
+    return positions
 
 
 def _get_border_suffix(d) -> str:
@@ -523,6 +578,7 @@ def measure_features(
     haralick_options: Optional[Dict[str, Any]] = None,
     verbose: bool = True,
     normalisation_list: Optional[List[Dict[str, Any]]] = None,
+    frame: Optional[int] = None,
     radial_intensity: Optional[Any] = None,
     radial_channel: Optional[Any] = None,
     spot_detection: Optional[Dict[str, Any]] = None,
@@ -548,6 +604,8 @@ def measure_features(
             If True, warnings will be logged.
     normalisation_list : list of dict, optional
             List of normalization operations to apply.
+    frame : int, optional
+            Frame being measured, named in the warning of a skipped correction.
     radial_intensity : Any, optional
             Deprecated/Unused parameter.
     radial_channel : Any, optional
@@ -596,7 +654,10 @@ def measure_features(
             df_spots = _run_spot_detection(img, label, spot_detection, channels)
 
         if normalisation_list:
-            _apply_image_normalization(img, label, normalisation_list, channels)
+            # A correction gives fractions and NaN, which an integer image cannot hold.
+            if not np.issubdtype(img.dtype, np.floating):
+                img = img.astype(float)
+            _apply_image_normalization(img, label, normalisation_list, channels, frame)
 
     # Initialize extra properties list and name check list
     extra = []  # Ensure 'extra' is defined regardless of import success
@@ -756,6 +817,15 @@ def measure_features(
 
     df_props.rename(columns={"label": "class_id"}, inplace=True)
     df_props["class_id"] = df_props["class_id"].astype(float)
+
+    if normalisation_list and img is not None:
+        # Over the cells: a local correction leaves its NaN there, and the rest of the frame as is.
+        measured = label > 0 if np.any(label) else np.ones_like(label, dtype=bool)
+        df_props.attrs["skipped_channels"] = [
+            channel
+            for k, channel in enumerate(channels)
+            if np.all(np.isnan(img[:, :, k][measured]))
+        ]
 
     return df_props
 
@@ -1235,17 +1305,22 @@ def local_normalisation(
         The locally normalized image.
     """
 
-    for index, cell in enumerate(np.unique(labels)):
+    backgrounds = dict(
+        zip(background_intensity["label"], background_intensity[measurement])
+    )
+    for cell in np.unique(labels):
         if cell == 0:
             continue
+        pixels = labels == cell
+        # A cell enclosed by others has no surroundings to measure: its background is unknown.
+        background = float(backgrounds.get(cell, np.nan))
         if operation == "subtract":
-            image[np.where(labels == cell)] = image[np.where(labels == cell)].astype(
-                float
-            ) - background_intensity[measurement][index - 1].astype(float)
+            image[pixels] = image[pixels].astype(float) - background
         elif operation == "divide":
-            image[np.where(labels == cell)] = image[np.where(labels == cell)].astype(
-                float
-            ) / background_intensity[measurement][index - 1].astype(float)
+            # As the other corrections: the ratio means nothing without a positive background.
+            image[pixels] = (
+                image[pixels].astype(float) / background if background > 0 else np.nan
+            )
     if clip:
         image[image <= 0.0] = 0.0
 
@@ -1259,6 +1334,7 @@ def normalise_by_cell(
     model: str = "median",
     operation: str = "subtract",
     clip: bool = False,
+    offset: Optional[float] = None,
 ) -> np.ndarray:
     """
     Normalizes an image based on the local background around each cell.
@@ -1277,12 +1353,19 @@ def normalise_by_cell(
         The normalization operation ("subtract" or "divide"). Default is "subtract".
     clip : bool, optional
         Whether to clip the normalized values. Default is False.
+    offset : float, optional
+        Camera black level, taken off both the image and the local background, as in the other
+        background corrections: a division gives (image - offset) / (background - offset). A
+        subtraction is unchanged. Defaults to None, no offset.
 
     Returns
     -------
     ndarray
         The normalized image.
     """
+
+    if offset and operation == "divide":
+        image = image.astype(float) - offset
 
     try:
         import celldetective.extra_properties as extra_props
