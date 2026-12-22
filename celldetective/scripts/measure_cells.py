@@ -16,6 +16,7 @@ from celldetective.utils.image_loaders import (
 from celldetective.utils.experiment import (
     extract_position_name,
     extract_experiment_channels,
+    get_position_movie_path,
 )
 from celldetective.utils.parsing import config_section_to_dict
 from celldetective.utils.data_cleaning import (
@@ -26,6 +27,7 @@ from celldetective.utils.data_cleaning import (
 from celldetective.measure import (
     drop_tonal_features,
     blank_skipped_channels,
+    image_for_isotropic,
     measure_features,
     measure_isotropic_intensity,
     center_of_mass_to_abs_coordinates,
@@ -178,11 +180,9 @@ else:
     label_path = None
 
 # Do this if features or Haralick is not None, else don't need stack
-try:
-    file = glob(pos + os.sep.join(["movie", f"{movie_prefix}*.tif"]))[0]
-except IndexError:
+file = get_position_movie_path(pos, movie_prefix)
+if file is None:
     logger.warning("Movie could not be found. Check the prefix. If you intended to measure texture or tone, this will not be performed.")
-    file = None
     haralick_option = None
     features = drop_tonal_features(features)
 
@@ -321,6 +321,11 @@ def measure_index(indices: List[int]) -> None:
             ].copy()
 
         if do_features:
+            raw_img = img
+            if background_correction and img is not None:
+                # Corrected in place, for the isotropic measurements below: an integer image
+                # cannot hold the correction.
+                img = img.astype(float)
             feature_table = measure_features(
                 img,
                 lbl,
@@ -332,6 +337,7 @@ def measure_index(indices: List[int]) -> None:
                 normalisation_list=background_correction,
                 frame=t,
                 spot_detection=spot_detection,
+                spot_image=raw_img,
             )
             if trajectories is None:
                 positions_at_t = _extract_coordinates_from_features(
@@ -347,9 +353,14 @@ def measure_index(indices: List[int]) -> None:
             )
 
         if do_iso_intensities and not trajectories is None:
+            iso_img = img
+            if do_features and background_correction and img is not None:
+                iso_img = image_for_isotropic(
+                    raw_img, img, lbl, background_correction, channel_names
+                )
             iso_table = measure_isotropic_intensity(
                 positions_at_t,
-                img,
+                iso_img,
                 channels=channel_names,
                 intensity_measurement_radii=intensity_measurement_radii,
                 column_labels=column_labels,

@@ -7,6 +7,7 @@ from typing import Optional, List, Dict, Any, Tuple
 import logging
 import numpy as np
 import inspect
+from functools import partial
 
 logger = logging.getLogger("celldetective")
 import json
@@ -86,9 +87,16 @@ _require_intensity_image = (
 )
 
 
+def _is_blank(mask, channel):
+    """Whether a channel holds only NaN in the cell, whatever its neighbours hold in the crop."""
+    # The first pixel of the cell settles it for nearly all.
+    first = np.unravel_index(np.argmax(mask), mask.shape)
+    return bool(np.isnan(channel[first]) and np.all(np.isnan(channel[mask])))
+
+
 def _blank_measurement(func, mask, channel):
     """
-    NaN in the shape of what a custom function returns, for a channel holding only NaN.
+    NaN in the shape of what a custom function returns, for a cell holding only NaN.
 
     All the cells of a table need the same shape, but such a channel must not reach the function:
     the shape is read from a call on a blank channel of zeros, or taken as a scalar if that fails.
@@ -119,10 +127,11 @@ def _blank_measurement(func, mask, channel):
 
 def _measure_channels(func, mask, intensity):
     """
-    Measure each channel with a custom function, NaN for a channel holding only NaN.
+    Measure each channel with a custom function, NaN where the cell holds only NaN.
 
-    Such a channel has nothing to measure (e.g. a measurement skipped its background
-    correction in this frame), and a custom function may not survive it.
+    Such a cell has nothing to measure (e.g. a measurement skipped the background correction
+    of the channel in this frame), and a custom function may not survive it, or measure the
+    neighbours instead.
 
     Parameters
     ----------
@@ -140,7 +149,7 @@ def _measure_channels(func, mask, intensity):
     """
     values = [
         None
-        if np.all(np.isnan(intensity[..., channel]))
+        if _is_blank(mask, intensity[..., channel])
         else func(mask, intensity[..., channel])
         for channel in range(intensity.shape[-1])
     ]
@@ -189,6 +198,13 @@ class CustomRegionProps(RegionProperties):
         # Cache signature information for extra properties
         self._signature_cache = {}
 
+    def _cut_sides(self) -> tuple:
+        """Sides of the crop on the border of the image: ``((top, bottom), (left, right))``."""
+        return tuple(
+            (side.start == 0, side.stop == size)
+            for side, size in zip(self.slice, self._label_image.shape)
+        )
+
     def __getattr__(self, attr: str) -> Any:
         """
         Get attribute.
@@ -223,15 +239,16 @@ class CustomRegionProps(RegionProperties):
         if attr in self._extra_properties:
             func = self._extra_properties[attr]
             n_args = _infer_number_of_required_args(func)
+            # Cache signature inspection for performance
+            if func not in self._signature_cache:
+                self._signature_cache[func] = dict(inspect.signature(func).parameters)
+            arg_dict = self._signature_cache[func]
+            if "cut_sides" in arg_dict:
+                func = partial(func, cut_sides=self._cut_sides())
             # determine whether func requires intensity image
             if n_args == 2:
                 if self._intensity_image is not None:
                     if self._multichannel:
-                        # Cache signature inspection for performance
-                        if func not in self._signature_cache:
-                            self._signature_cache[func] = dict(inspect.signature(func).parameters)
-                        arg_dict = self._signature_cache[func]
-                        
                         if (
                             self._channel_name_to_idx is not None
                             and "target_channel" in arg_dict
@@ -249,10 +266,10 @@ class CustomRegionProps(RegionProperties):
                             idx = self._channel_name_to_idx.get(default_channel, -1)
                             if idx >= 0:
                                 channel = self.image_intensity[..., idx]
-                                # Nothing to measure in a channel of NaN: its slot stays NaN.
+                                # Nothing to measure in a cell of NaN: its slot stays NaN.
                                 res = (
                                     _blank_measurement(func, self.image, channel)
-                                    if np.all(np.isnan(channel))
+                                    if _is_blank(self.image, channel)
                                     else func(self.image, channel)
                                 )
                                 if isinstance(res, tuple):

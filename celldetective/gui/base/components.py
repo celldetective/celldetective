@@ -237,6 +237,30 @@ def set_disabled_reason(widget: QWidget, reason: str) -> _DisabledReason:
     return _DisabledReason(widget, reason)
 
 
+def ask_to_discard(parent: Optional[QWidget], title: str, message: str) -> bool:
+    """
+    Ask whether to lose unsaved work, defaulting to No.
+
+    Parameters
+    ----------
+    parent : QWidget or None
+        The window the question belongs to.
+    title : str
+        The box title.
+    message : str
+        The question, answered Yes to lose the work.
+
+    Returns
+    -------
+    bool
+        Whether the user accepted to lose it.
+    """
+    answer = QMessageBox.question(
+        parent, title, message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+    )
+    return answer == QMessageBox.Yes
+
+
 def generic_message(message: str, msg_type: Optional[str] = "info") -> None:
     """
     Show a generic message box.
@@ -261,6 +285,32 @@ def generic_message(message: str, msg_type: Optional[str] = "info") -> None:
     message_box.setWindowTitle(msg_type)
     message_box.setStandardButtons(QMessageBox.Ok)
     _ = message_box.exec()
+
+
+def show_user_errors() -> None:
+    """
+    Show an uncaught :class:`~celldetective.exceptions.UserFacingError` in a
+    message box, and log its message without a traceback. Any other exception
+    goes on to the previous hook.
+
+    An action of the GUI (opening a viewer, for one) can then stop on a problem
+    with the user's data by raising, wherever it is found.
+    """
+
+    import sys
+
+    from celldetective.exceptions import UserFacingError
+
+    previous = sys.excepthook
+
+    def hook(exc_type, exc_value, exc_traceback):
+        if isinstance(exc_value, UserFacingError):
+            logger.error(str(exc_value))
+            generic_message(str(exc_value), "warning")
+            return
+        previous(exc_type, exc_value, exc_traceback)
+
+    sys.excepthook = hook
 
 
 class CelldetectiveItemDelegate(QStyledItemDelegate):

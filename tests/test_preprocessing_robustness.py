@@ -28,9 +28,14 @@ from celldetective.preprocessing import (
     register_stacks,
 )
 from celldetective.utils.experiment import get_position_movie_path
-from tests.preprocessing_helpers import FIELD, write_experiment, write_movie
-
-QUIET = dict(show_progress_per_well=False, show_progress_per_pos=False)
+from tests.preprocessing_helpers import (
+    FIELD,
+    QUIET,
+    illumination_field,
+    write_config,
+    write_experiment,
+    write_movie,
+)
 
 
 def _offset(exp_dir, **kwargs):
@@ -113,10 +118,7 @@ def test_empty_prefix_reports_the_corrected_stack_and_its_new_name(tmp_path):
 def test_prefix_set_as_the_guides_ask_reports_the_corrected_stack(tmp_path):
     exp_dir, (movie_dir,) = write_experiment(tmp_path, [1])
     _offset(exp_dir)
-    config = tmp_path / "Experiment" / "config.ini"
-    config.write_text(
-        config.read_text().replace("movie_prefix = sample", "movie_prefix = Corrected_")
-    )
+    write_config(tmp_path / "Experiment", prefix="Corrected_")
 
     ((source, output),) = already_corrected_movies(exp_dir)
 
@@ -465,13 +467,15 @@ def test_division_by_a_background_below_zero_is_nan():
     )
 
 
-def test_measurement_skips_an_unfittable_frame_and_says_which(monkeypatch):
-    warned = []
-    monkeypatch.setattr("celldetective.measure.logger.warning", warned.append)
-    image = 100 + np.random.default_rng(0).normal(0, 5, (FIELD, FIELD, 2))
+def _one_cell():
+    """Labels of a frame holding one square cell."""
     label = np.zeros((FIELD, FIELD), dtype=int)
     label[20:30, 20:30] = 1
-    norm = dict(
+    return label
+
+
+def _unfittable_normalisation():
+    return dict(
         correction_type="fit",
         target_channel="first",
         threshold_on_std=0.0,
@@ -479,6 +483,14 @@ def test_measurement_skips_an_unfittable_frame_and_says_which(monkeypatch):
         model="paraboloid",
         clip=False,
     )
+
+
+def test_measurement_skips_an_unfittable_frame_and_says_which(monkeypatch):
+    warned = []
+    monkeypatch.setattr("celldetective.measure.logger.warning", warned.append)
+    image = 100 + np.random.default_rng(0).normal(0, 5, (FIELD, FIELD, 2))
+    label = _one_cell()
+    norm = _unfittable_normalisation()
 
     measure = dict(features=["area", "intensity_mean"], channels=["first", "second"])
 
@@ -497,21 +509,9 @@ def test_measurement_skips_an_unfittable_frame_and_says_which(monkeypatch):
     assert table["second_mean"].iloc[1] == pytest.approx(image[20:30, 20:30, 1].mean())
 
 
-def _unfittable_normalisation():
-    return dict(
-        correction_type="fit",
-        target_channel="first",
-        threshold_on_std=0.0,
-        operation="divide",
-        model="paraboloid",
-        clip=False,
-    )
-
-
 def test_a_second_correction_of_a_skipped_channel_is_skipped_too():
     image = 100 + np.random.default_rng(0).normal(0, 5, (FIELD, FIELD, 2))
-    label = np.zeros((FIELD, FIELD), dtype=int)
-    label[20:30, 20:30] = 1
+    label = _one_cell()
     norm = _unfittable_normalisation()
 
     table = measure_features(
@@ -528,8 +528,7 @@ def test_a_second_correction_of_a_skipped_channel_is_skipped_too():
 
 def test_an_integer_image_can_skip_its_correction():
     image = (100 + np.random.default_rng(0).normal(0, 5, (FIELD, FIELD, 2))).astype(np.uint16)
-    label = np.zeros((FIELD, FIELD), dtype=int)
-    label[20:30, 20:30] = 1
+    label = _one_cell()
 
     table = measure_features(
         image,
@@ -551,8 +550,7 @@ def test_measurement_uses_the_downsampling_of_the_correction(monkeypatch):
         return img
 
     monkeypatch.setattr("celldetective.measure.field_correction", fake_correction)
-    label = np.zeros((FIELD, FIELD), dtype=int)
-    label[20:30, 20:30] = 1
+    label = _one_cell()
 
     measure_features(
         np.ones((FIELD, FIELD, 1)),
@@ -600,16 +598,8 @@ def test_a_cell_with_nothing_to_measure_keeps_the_shape_of_the_others(target_cha
 
 def test_skipped_channel_leaves_no_value_of_an_earlier_measurement():
     image = 100 + np.random.default_rng(0).normal(0, 5, (FIELD, FIELD, 2))
-    label = np.zeros((FIELD, FIELD), dtype=int)
-    label[20:30, 20:30] = 1
-    norm = dict(
-        correction_type="fit",
-        target_channel="adhesion",
-        threshold_on_std=0.0,
-        operation="divide",
-        model="paraboloid",
-        clip=False,
-    )
+    label = _one_cell()
+    norm = dict(_unfittable_normalisation(), target_channel="adhesion")
     channels = ["adhesion", "adhesion_channel"]
     table = measure_features(
         image.copy(),
@@ -636,6 +626,67 @@ def test_skipped_channel_leaves_no_value_of_an_earlier_measurement():
     assert merged["adhesion_channel_mean"].iloc[0] == pytest.approx(measured)
 
 
+def test_skipped_channel_clears_every_column_measured_in_it():
+    image = 100 + np.random.default_rng(0).normal(0, 5, (FIELD, FIELD, 2))
+    channels = ["other_channel", "adhesion_channel"]
+    measure = dict(
+        features=["area", "intensity_mean", "area_dark_intensity"],
+        channels=channels,
+        haralick_options=dict(target_channel=1),
+    )
+    earlier = measure_features(image.copy(), _one_cell(), **measure)
+    earlier["class_adhesion_channel"] = 1
+    norm = dict(_unfittable_normalisation(), target_channel="adhesion_channel")
+    table = measure_features(
+        image.copy(), _one_cell(), normalisation_list=[norm], **measure
+    )
+    assert "area_dark_adhesion_channel" in earlier
+    assert "haralick_contrast_adhesion_channel" in earlier
+
+    cleared = blank_skipped_channels(earlier, table, channels)
+
+    kept = {column for column in cleared if cleared[column].notna().any()}
+    assert kept == {"class_id", "area", "other_channel_mean", "class_adhesion_channel"}
+
+
+def test_a_cell_without_a_background_is_not_measured_from_its_neighbours():
+    image, label = _cell_on_a_flat_background()
+    yy, xx = np.mgrid[:FIELD, :FIELD]
+    # A disk: the corners of its crop belong to the cell around it.
+    label[(yy - 25) ** 2 + (xx - 25) ** 2 <= 9] = 2
+    norm = dict(
+        correction_type="local",
+        target_channel="adhesion_channel",
+        distance=5,
+        model="median",
+        operation="divide",
+        clip=False,
+    )
+
+    table = measure_features(
+        image[..., np.newaxis],
+        label,
+        features=["intensity_center_of_mass_displacement", "area_dark_intensity"],
+        channels=["adhesion_channel"],
+        normalisation_list=[norm],
+    ).set_index("class_id")
+
+    assert len(table.columns) == 5
+    assert table.loc[1.0].notna().all()
+    assert table.loc[2.0].isna().all()
+
+
+@pytest.mark.parametrize("model", ["paraboloid", "plane"])
+def test_unknown_pixels_are_left_out_of_the_fit(model):
+    image = 100 + np.random.default_rng(0).normal(0, 1, (FIELD, FIELD))
+    image[:30] = np.nan
+
+    corrected = field_correction(image, threshold=1000, model=model, downsample=1)
+
+    assert np.isnan(corrected[:30]).all()
+    assert corrected[30:].mean() == pytest.approx(1.0, abs=0.01)
+
+
 def test_an_empty_channel_never_reaches_a_custom_measurement():
     def fragile(regionmask, intensity_image):
         assert not np.isnan(intensity_image).all()
@@ -643,8 +694,7 @@ def test_an_empty_channel_never_reaches_a_custom_measurement():
 
     image = np.ones((FIELD, FIELD, 2))
     image[:, :, 0] = np.nan
-    label = np.zeros((FIELD, FIELD), dtype=int)
-    label[20:30, 20:30] = 1
+    label = _one_cell()
 
     table = regionprops_table(
         label,
@@ -665,9 +715,7 @@ def _simulated_field(size=256):
     """An illumination paraboloid, cells of known signal on top, and noise."""
     rng = np.random.default_rng(0)
     yy, xx = np.mgrid[:size, :size]
-    illumination = 100 + 400 * (
-        1 - 0.5 * ((yy - size / 2) ** 2 + (xx - size / 2) ** 2) / (size / 2) ** 2
-    )
+    illumination = illumination_field(size)
     cells = np.zeros((size, size))
     for cy, cx in rng.uniform(0, size, (40, 2)):
         cells += 300 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 6**2))
@@ -787,8 +835,7 @@ def test_measurement_uses_the_black_level():
 def _cell_on_a_flat_background():
     """A cell at 300 over a background of 100, both above the black level."""
     image = np.full((FIELD, FIELD), BLACK_LEVEL + 100.0)
-    label = np.zeros((FIELD, FIELD), dtype=int)
-    label[20:30, 20:30] = 1
+    label = _one_cell()
     image[label == 1] = BLACK_LEVEL + 300.0
     return image, label
 

@@ -6,7 +6,7 @@ import tifffile
 
 from celldetective.preprocessing import first_step_outputs
 from celldetective.processes.background_correction import BackgroundCorrectionProcess
-from tests.preprocessing_helpers import FIELD, write_experiment
+from tests.preprocessing_helpers import FIELD, write_experiment, write_movie
 
 
 class Queue:
@@ -26,22 +26,23 @@ def experiment(tmp_path):
     return exp_dir, movie_dir
 
 
+def _options(exp_dir, **protocol):
+    """The options of a correction, as Submit sends them."""
+    return {
+        "exp_dir": exp_dir,
+        "well_option": "*",
+        "position_option": "*",
+        "target_channel": "Channel1",
+        "export": True,
+        "return_stacks": False,
+        **protocol,
+    }
+
+
 def _run(exp_dir, **protocol):
     """Run the process in this one, as it would run in its own."""
     queue = Queue()
-    BackgroundCorrectionProcess(
-        queue,
-        process_args={
-            "exp_dir": exp_dir,
-            "well_option": "*",
-            "position_option": "*",
-            "target_channel": "Channel1",
-            "export": True,
-            "return_stacks": False,
-            "activation_protocol": [["gauss", 2], ["std", 4]],
-            **protocol,
-        },
-    ).run()
+    BackgroundCorrectionProcess(queue, process_args=_options(exp_dir, **protocol)).run()
     return queue.messages
 
 
@@ -60,17 +61,8 @@ def test_fit_receives_the_offset(experiment, monkeypatch):
 def _run_steps(exp_dir, *steps):
     """Run a list of corrections, as Submit does."""
     queue = Queue()
-    common = dict(
-        exp_dir=exp_dir,
-        well_option="*",
-        position_option="*",
-        target_channel="Channel1",
-        export=True,
-        return_stacks=False,
-        activation_protocol=[["gauss", 2], ["std", 4]],
-    )
     BackgroundCorrectionProcess(
-        queue, process_args={"steps": [{**common, **step} for step in steps]}
+        queue, process_args={"steps": [_options(exp_dir, **step) for step in steps]}
     ).run()
     return queue.messages
 
@@ -176,7 +168,7 @@ def test_options_of_a_step_do_not_reach_the_next(experiment, monkeypatch):
     received = []
     monkeypatch.setattr(
         "celldetective.preprocessing.correct_background_model",
-        lambda *args, **kwargs: received.append(kwargs["offset"]),
+        lambda *args, **kwargs: received.append(kwargs.get("offset")),
     )
 
     _run_steps(experiment[0], {**FIT, "offset": 50.0}, FIT)
@@ -194,6 +186,16 @@ def test_a_failed_step_stops_the_list(experiment):
     assert not (movie_dir / "Corrected_sample.tif").exists()
     (error,) = [m for m in messages if isinstance(m, dict) and m.get("status") == "error"]
     assert error["message"].startswith("[Step 1/2] ")
+    assert "next steps were not run" in error["message"]
+
+
+def test_a_failed_last_step_names_no_step_after_it(experiment):
+    exp_dir, _ = experiment
+
+    messages = _run_steps(exp_dir, OFFSET, {**FIT, "threshold_on_std": 0.0})
+
+    (error,) = [m for m in messages if isinstance(m, dict) and m.get("status") == "error"]
+    assert "next steps" not in error["message"]
 
 
 def test_chain_corrects_the_stack_of_the_first_step_in_place(experiment):
@@ -214,13 +216,27 @@ def test_chain_corrects_the_stack_of_the_first_step_in_place(experiment):
     assert not np.array_equal(first, second)
 
 
+def test_a_dark_frame_does_not_stop_the_movie(experiment):
+    exp_dir, movie_dir = experiment
+    movie = tifffile.imread(movie_dir / "sample.tif")
+    movie[1] = 10 + np.random.default_rng(0).normal(0, 1, movie[1].shape)
+    write_movie(movie_dir / "sample.tif", movie)
+
+    messages = _run(exp_dir, **{**FIT, "operation": "divide", "offset": 50})
+
+    assert "finished" in _statuses(messages)
+    corrected = np.squeeze(tifffile.imread(movie_dir / "Corrected_sample.tif"))
+    assert np.isnan(corrected).all(axis=(1, 2)).tolist() == [False, True, False]
+
+
 @pytest.mark.parametrize(
     "protocol, reason",
     [
         ({**MODEL_FREE, "threshold_on_std": 0.0}, "threshold is too low"),
         ({**FIT, "threshold_on_std": 0.0}, "background pixels"),
+        ({**FIT, "operation": "divide", "offset": 10_000}, "offset is below"),
     ],
-    ids=["model-free", "fit"],
+    ids=["model-free", "fit", "offset above the background"],
 )
 def test_impossible_correction_reaches_the_progress_window(experiment, protocol, reason):
     exp_dir, movie_dir = experiment

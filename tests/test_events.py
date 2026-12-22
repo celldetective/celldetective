@@ -69,6 +69,25 @@ def test_survival_against_an_exposure():
 		compute_survival(df.assign(in_contact=-1), "class_death", "t_death", exposure="in_contact")
 
 
+def test_exposure_goes_to_the_right_cells_when_others_are_left_out():
+	# Cell 1 enters from the side at frame 3; cell 3 has a first detection.
+	rows = []
+	for track, first, cls_first, t_first, contact, t_death in (
+		(1, 3, 2, 2.5, 100, 6), (2, 0, 0, -1.0, 1, 4), (3, 2, 0, 1.5, 2, 6)):
+		for frame in range(first, 8):
+			rows.append(dict(position="p", TRACK_ID=track, FRAME=frame, class_death=0, t_death=t_death,
+							 class_firstdetection=cls_first, t_firstdetection=t_first, in_contact=contact))
+	df = pd.DataFrame(rows)
+
+	km = compute_survival(df, "class_death", "t_death", exposure="in_contact")
+	# From the start of the movie: cell 2 over frames 0-3, cell 3 over frames 2-5.
+	assert sorted(km.durations) == [4, 8]
+
+	km = compute_survival(df, "class_death", "t_death", t_reference="t_firstdetection", exposure="in_contact")
+	# From the first detection: only cell 3 has one that was observed.
+	assert list(km.durations) == [8]
+
+
 def test_cure_model_recovers_the_resistant_fraction():
 	rng = np.random.default_rng(0)
 	n, f, rate = 600, 0.3, 0.2

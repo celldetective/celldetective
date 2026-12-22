@@ -61,6 +61,9 @@ from celldetective.log_manager import positionlogger
 
 logger = get_logger(__name__)
 
+# Prefix of the stacks that the corrections write, and that a chain or a re-run recognizes.
+CORRECTED_PREFIX = "Corrected"
+
 
 def _log_preprocessing_step(pos_path: str, correction_type: str, params: Dict[str, Any]) -> None:
     """
@@ -201,9 +204,9 @@ def already_corrected_movies(
         the name of the stack that would be written next to it.
     """
     return [
-        (stack_path, os.path.basename(_output_path(stack_path, "Corrected")))
+        (stack_path, os.path.basename(_output_path(stack_path, CORRECTED_PREFIX)))
         for _, stack_path in _selected_movies(experiment, well_option, position_option)
-        if os.path.basename(stack_path).startswith("Corrected_")
+        if os.path.basename(stack_path).startswith(f"{CORRECTED_PREFIX}_")
     ]
 
 
@@ -231,7 +234,7 @@ def first_step_outputs(
         to the next corrections of the chain.
     """
     return {
-        str(position): _output_path(stack_path, "Corrected")
+        str(position): _output_path(stack_path, CORRECTED_PREFIX)
         for position, stack_path in _selected_movies(
             experiment, well_option, position_option
         )
@@ -711,7 +714,7 @@ def correct_background_model_free(
     movie_prefix: Optional[str] = None,
     fix_nan: bool = False,
     activation_protocol: List[List[Any]] = [["gauss", 2], ["std", 4]],
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
     subset_indices: Optional[List[int]] = None,
     preview_frames: Optional[int] = None,
@@ -1045,7 +1048,7 @@ def apply_background_to_stack(
     operation: Literal["divide", "subtract"] = "divide",
     clip: bool = False,
     export: bool = False,
-    prefix: Optional[str] = "Corrected",
+    prefix: Optional[str] = CORRECTED_PREFIX,
     fix_nan: bool = False,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
@@ -1121,7 +1124,7 @@ def apply_background_to_stack(
     """
 
     if stack_length is None:
-        stack_length = auto_load_number_of_frames(stack_path)
+        stack_length = auto_load_number_of_frames(stack_path, nbr_channels)
         if stack_length is None:
             logger.error("stack length not provided")
             return None
@@ -1344,6 +1347,8 @@ def _fit_surface(
     """
     Fit ``surface`` to the image by least squares, over the pixels that are not masked.
 
+    The unknown (NaN) pixels, as a previous correction can leave, are left out of the fit too.
+
     Raises
     ------
     ValueError
@@ -1352,17 +1357,19 @@ def _fit_surface(
     """
     from lmfit import Parameters, Model
 
-    xx, yy = np.meshgrid(np.arange(image.shape[1]), np.arange(image.shape[0]))
-    weights = np.ones_like(xx, dtype=float)
-    if cell_masks is not None:
-        weights[np.where(cell_masks > 0)] = 0.0
+    yy, xx = np.ogrid[: image.shape[0], : image.shape[1]]
+    masks = np.zeros(1) if cell_masks is None else cell_masks
 
     # Downsample for faster fitting
     step = max(int(downsample), 1)
-    image_fit, xx_fit, yy_fit, weights_fit = (
+    image_fit, xx_fit, yy_fit, masks_fit = (
         (a if edge_exclusion is None else unpad(a, edge_exclusion))[::step, ::step]
-        for a in (image, xx, yy, weights)
+        for a in (np.broadcast_to(a, image.shape) for a in (image, xx, yy, masks))
     )
+    known = np.isfinite(image_fit)
+    weights_fit = np.where((masks_fit > 0) | ~known, 0.0, 1.0)
+    # Even without weight, a NaN stops the fit.
+    image_fit = np.where(known, image_fit, 0.0)
 
     if np.count_nonzero(weights_fit) < len(initial_values):
         raise UnfittableBackgroundError(
@@ -1377,9 +1384,6 @@ def _fit_surface(
     result = model.fit(
         image_fit, x=xx_fit, y=yy_fit, weights=weights_fit, params=params, max_nfev=3000
     )
-    del model
-    collect()
-
     return surface(xx, yy, **result.params)
 
 
@@ -1503,7 +1507,7 @@ def correct_background_model(
     return_stacks: bool = False,
     movie_prefix: Optional[str] = None,
     activation_protocol: List[List[Any]] = [["gauss", 2], ["std", 4]],
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
     downsample: int = 10,
     subset_indices: Optional[List[int]] = None,
@@ -1666,7 +1670,7 @@ def fit_and_apply_model_background_to_stack(
     clip: bool = False,
     export: bool = False,
     activation_protocol: List[List[Any]] = [["gauss", 2], ["std", 4]],
-    prefix: str = "Corrected",
+    prefix: str = CORRECTED_PREFIX,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
     downsample: int = 10,
@@ -1723,6 +1727,12 @@ def fit_and_apply_model_background_to_stack(
     numpy.ndarray, optional
             The corrected image stack if `return_stacks` is True, otherwise None.
 
+    Raises
+    ------
+    ValueError
+            If the corrected channel is NaN in every frame, as with an offset above the
+            background, or if a frame cannot be corrected. No stack is written.
+
     Notes
     -----
     - The function loads frames from the image stack, applies background correction to each frame,
@@ -1737,7 +1747,7 @@ def fit_and_apply_model_background_to_stack(
 
     from tqdm import tqdm
 
-    stack_length_auto = auto_load_number_of_frames(stack_path)
+    stack_length_auto = auto_load_number_of_frames(stack_path, nbr_channels)
     if stack_length_auto is None and stack_length is None:
         logger.error("Stack length not provided...")
         return None
@@ -1751,6 +1761,7 @@ def fit_and_apply_model_background_to_stack(
         frame_indices = subset_indices
 
     def corrected_frames():
+        any_value = False
         for i in tqdm(frame_indices):
             frames = load_frames(
                 list(np.arange(i, (i + nbr_channels))),
@@ -1767,6 +1778,7 @@ def fit_and_apply_model_background_to_stack(
                 downsample=downsample,
                 offset=offset,
             )
+            any_value |= bool(np.any(np.isfinite(frames[:, :, target_channel_index])))
             yield frames
 
             if progress_callback:
@@ -1776,6 +1788,12 @@ def fit_and_apply_model_background_to_stack(
                     total=stack_length,
                     stage="correcting",
                 )
+        # A dark frame can be all NaN, but not the whole movie. Before the stack is replaced.
+        if not any_value:
+            raise ValueError(
+                "The corrected channel is NaN in every frame: the fitted background is never "
+                "positive. Check that the offset is below the background."
+            )
 
     return _write_frames(
         corrected_frames(),
@@ -1851,17 +1869,16 @@ def field_correction(
     """
 
     _check_operation(operation)
-    target_copy = img.copy().astype(float)
-    if np.percentile(target_copy.flatten(), 99.9) == 0.0:
+    # A float copy: below the black level, an unsigned image would wrap around.
+    img = np.array(img, dtype=float)
+    if np.percentile(img, 99.9) == 0.0:
         # A blank frame: nothing was fitted.
         if return_bg:
-            return target_copy, np.full(target_copy.shape, np.nan)
-        return target_copy
+            return img, np.full(img.shape, np.nan)
+        return img
 
     edge = estimate_unreliable_edge(activation_protocol)
-    mask = _non_background_mask(target_copy, threshold, activation_protocol, edge).astype(
-        int
-    )
+    mask = _non_background_mask(img.copy(), threshold, activation_protocol, edge)
     masked_fraction = np.mean(unpad(mask, edge))
     if masked_fraction > 0.75:
         # On simulated cells the fit held up to 66% of the pixels masked, and failed at 89%.
@@ -1874,8 +1891,7 @@ def field_correction(
     )
     if offset:
         background = background - offset
-        # As floats: below the black level, an unsigned image would wrap around.
-        img = target_copy - offset
+        img = img - offset
 
     if operation == "divide":
         positive = background > 0
@@ -1947,14 +1963,11 @@ def fit_background_model(
     fits = {"paraboloid": fit_paraboloid, "plane": fit_plane}
     if model not in fits:
         raise ValueError(f"Unknown model {model!r}: it must be one of {sorted(fits)}.")
-    return np.asarray(
-        fits[model](
-            img.astype(float),
-            cell_masks=cell_masks,
-            edge_exclusion=edge_exclusion,
-            downsample=downsample,
-        ),
-        dtype=float,
+    return fits[model](
+        img.astype(float),
+        cell_masks=cell_masks,
+        edge_exclusion=edge_exclusion,
+        downsample=downsample,
     )
 
 
@@ -1970,7 +1983,7 @@ def correct_channel_offset(
     export: bool = False,
     return_stacks: bool = False,
     movie_prefix: Optional[str] = None,
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
     source_stacks: Optional[Dict[str, str]] = None,
     **kwargs: Any,
@@ -2090,7 +2103,7 @@ def correct_channel_offset_single_stack(
     correction_vertical: int = 0,
     correction_horizontal: int = 0,
     export: bool = False,
-    prefix: str = "Corrected",
+    prefix: str = CORRECTED_PREFIX,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
 ) -> Optional[np.ndarray]:
@@ -2132,7 +2145,7 @@ def correct_channel_offset_single_stack(
     from tqdm import tqdm
     from scipy.ndimage import shift
 
-    stack_length_auto = auto_load_number_of_frames(stack_path)
+    stack_length_auto = auto_load_number_of_frames(stack_path, nbr_channels)
     if stack_length_auto is None and stack_length is None:
         logger.error("Stack length not provided...")
         return None
@@ -2193,7 +2206,7 @@ def register_stacks(
     export: bool = False,
     return_stacks: bool = False,
     movie_prefix: Optional[str] = None,
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
     source_stacks: Optional[Dict[str, str]] = None,
 ) -> Optional[List[np.ndarray]]:
@@ -2360,7 +2373,7 @@ def register_single_stack(
     downscale: int = 1,
     highpass_sigma: float = 20.0,
     export: bool = False,
-    prefix: Optional[str] = "Corrected",
+    prefix: Optional[str] = CORRECTED_PREFIX,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
 ) -> Optional[np.ndarray]:
@@ -2433,7 +2446,7 @@ def register_single_stack(
             f"The flattening radius cannot be negative, got {highpass_sigma}."
         )
 
-    stack_length_auto = auto_load_number_of_frames(stack_path)
+    stack_length_auto = auto_load_number_of_frames(stack_path, nbr_channels)
     if stack_length_auto is None and stack_length is None:
         logger.error("Stack length not provided...")
         return None

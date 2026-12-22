@@ -14,9 +14,8 @@ from celldetective.preprocessing import (
     estimate_background_per_condition,
     register_stacks,
 )
+from tests.preprocessing_helpers import QUIET
 from tests.test_registration import DRIFTS, FIELD, _write_experiment
-
-QUIET = dict(show_progress_per_well=False, show_progress_per_pos=False)
 
 
 @pytest.fixture

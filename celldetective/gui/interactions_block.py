@@ -559,7 +559,7 @@ class NeighPanel(ControlPanelBlock, Styles):
         """
         from celldetective.gui.workers import ProgressWindow
         from celldetective.processes.compute_neighborhood import NeighborhoodProcess
-        from celldetective.signals import analyze_pair_signals_at_position
+        from celldetective.processes.detect_pair_events import PairSignalAnalysisProcess
         from celldetective.relative_measurements import rel_measure_at_position
 
         # if self.parent_window.well_list.currentText().startswith('Multiple'):
@@ -612,13 +612,25 @@ class NeighPanel(ControlPanelBlock, Styles):
             if self.measure_pairs_action.isChecked() and not self.neigh_action.isChecked():
                 rel_measure_at_position(pos)
 
-            if self.signal_analysis_action.isChecked():
-                analyze_pair_signals_at_position(
-                    pos,
-                    self.pair_signal_models_list.currentText(),
-                    use_gpu=self.parent_window.parent_window.use_gpu,
-                    populations=self.parent_window.populations,
-                )
+        if self.signal_analysis_action.isChecked():
+            wells = list(batch_structure.values())
+            for w, well in enumerate(wells):
+                for p, pos in enumerate(well["positions"]):
+                    self.job = ProgressWindow(
+                        PairSignalAnalysisProcess,
+                        parent_window=self,
+                        title="Pair events",
+                        process_args={
+                            "pos": pos,
+                            "model_name": self.pair_signal_models_list.currentText(),
+                            "use_gpu": self.parent_window.parent_window.use_gpu,
+                            "populations": self.parent_window.populations,
+                            "well_progress": round(w / len(wells) * 100),
+                            "pos_progress": round(p / len(well["positions"]) * 100),
+                        },
+                    )
+                    if self.job.exec_() == QDialog.Rejected:
+                        return None
 
         self.parent_window.update_position_options()
         for action in [

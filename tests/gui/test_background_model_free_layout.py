@@ -95,19 +95,14 @@ def test_fit_radius_goes_into_the_protocol(layout):
     assert protocol["opt_radius"] == pytest.approx(250.5)
 
 
-def test_empty_fit_radius_is_full_frame_and_zero_is_rejected(layout, monkeypatch):
-    radius_warnings = []
-    monkeypatch.setattr(
-        "celldetective.gui.gui_utils.generic_message",
-        lambda *args, **kwargs: radius_warnings.append(args),
-    )
+def test_empty_fit_radius_is_full_frame_and_zero_is_rejected(layout, warnings):
     layout.regress_cb.setChecked(True)
     assert layout.correction_parameters()["opt_radius"] is None
 
     layout.radius_le.setText("0")
     layout.add_correction_btn.click()
     assert layout.parent_window.protocols == []
-    assert radius_warnings
+    assert warnings
 
 
 def test_invalid_threshold_is_rejected(layout, monkeypatch):

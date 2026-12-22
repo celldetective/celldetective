@@ -26,12 +26,11 @@ from celldetective.log_manager import get_logger
 logger = get_logger(__name__)
 
 
-import pandas as pd
 import gc
+import pandas as pd
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type annotations
     import dask.array as da
-    import napari
 
 
 def extract_well_from_position(pos_path: str) -> str:
@@ -1012,13 +1011,74 @@ def movie_pattern(prefix: str = "") -> str:
     return prefix + "*.tif"
 
 
+def movie_patterns(prefix: str = "") -> List[str]:
+    """
+    Give the patterns selecting the movies of a position, from its prefix.
+
+    A movie is a ``.tif`` or a ``.tiff`` file, so ``.ome.tif`` and
+    ``.ome.tiff`` (the Bio-Formats default) are found as well. Every lookup of
+    a movie by its prefix goes through these patterns, so that what is counted
+    is what is loaded.
+
+    Parameters
+    ----------
+    prefix : str, optional
+            The movie prefix. Defaults to an empty string, which takes any
+            stack.
+
+    Returns
+    -------
+    list of str
+            The patterns, to glob in a movie folder or to match a name against
+            with ``fnmatch``.
+
+    Examples
+    --------
+    >>> movie_patterns('Alexa488_')
+    ['Alexa488_*.tif', 'Alexa488_*.tiff']
+
+    """
+
+    return [movie_pattern(prefix), movie_pattern(prefix) + "f"]
+
+
+def find_position_movies(pos: str, prefix: str = "") -> List[str]:
+    """
+    List the movies of a position matching a prefix, in natural order.
+
+    Parameters
+    ----------
+    pos : str
+            The position folder, holding a ``movie`` subfolder.
+    prefix : str, optional
+            The movie prefix. Defaults to an empty string.
+
+    Returns
+    -------
+    list of str
+            The matching files, naturally sorted, so that the same one comes
+            first on every file system.
+
+    """
+
+    movies = []
+    for pattern in movie_patterns(prefix):
+        movies += glob(os.path.join(pos, "movie", pattern))
+    return natsorted(movies)
+
+
+# The lookups already reported as ambiguous, so that each is reported once.
+_AMBIGUOUS_REPORTED = set()
+
+
 def get_position_movie_path(pos: str, prefix: str = "") -> Optional[str]:
     """
     Get the path of the movie file for a given position.
 
     This function constructs the path to a movie file within a given position directory.
-    It searches for TIFF files that match the specified prefix. If multiple matching files
-    are found, the first one is returned.
+    It searches for ``.tif`` and ``.tiff`` files that match the specified prefix. If
+    several match, the first in natural order is returned, with a warning, unless they
+    are the files of one multi-file OME-TIFF set.
 
     Parameters
     ----------
@@ -1048,14 +1108,31 @@ def get_position_movie_path(pos: str, prefix: str = "") -> Optional[str]:
 
     """
 
-    if not pos.endswith(os.sep):
-        pos += os.sep
-    # Sorted: the order of glob depends on the file system.
-    movies = sorted(glob(pos + os.sep.join(["movie", movie_pattern(prefix)])))
-    if len(movies) > 0:
-        stack_path = movies[0]
-    else:
-        stack_path = None
+    movies = find_position_movies(pos, prefix)
+    if not movies:
+        return None
+
+    stack_path = movies[0]
+    if len(movies) > 1:
+        # The files of one multi-file OME-TIFF set all match: they are one movie.
+        from celldetective.utils.image_loaders import _get_page_plan, _path_key
+
+        try:
+            plan = _get_page_plan(stack_path)
+        except OSError:
+            plan = None
+        in_set = plan.files if plan is not None else {_path_key(stack_path)}
+        others = [m for m in movies[1:] if _path_key(m) not in in_set]
+        key = (os.path.abspath(pos), prefix, tuple(movies))
+        if others and key not in _AMBIGUOUS_REPORTED:
+            _AMBIGUOUS_REPORTED.add(key)
+            logger.warning(
+                f"{len(others) + 1} movies match the prefix '{prefix}' in "
+                f"{os.path.join(pos, 'movie')}: "
+                f"{', '.join(os.path.basename(m) for m in movies)}. "
+                f"Using {os.path.basename(stack_path)}; give a prefix that "
+                f"selects a single movie."
+            )
 
     return stack_path
 
@@ -1147,7 +1224,7 @@ def list_movies_per_position(experiment: Union[str, Path]) -> Dict[str, List[str
     movies = {}
     for well in get_experiment_wells(str(experiment)):
         for pos in get_positions_in_well(well):
-            stacks = glob(os.path.join(pos, "movie", movie_pattern()))
+            stacks = find_position_movies(pos)
             movies[pos] = sorted(os.path.basename(s) for s in stacks)
 
     return movies
@@ -1207,11 +1284,11 @@ def count_movies_matching_prefix(
 
     # The names are matched against the pattern the software globs rather than
     # compared to the prefix, so that what is counted here is what would be
-    # loaded (see movie_pattern).
-    matched = [
-        positions_of_movie[name]
-        for name in fnmatch.filter(positions_of_movie, movie_pattern(prefix))
-    ]
+    # loaded (see movie_patterns).
+    names = set()
+    for pattern in movie_patterns(prefix):
+        names.update(fnmatch.filter(positions_of_movie, pattern))
+    matched = [positions_of_movie[name] for name in names]
     return len(set().union(*matched)), sum(len(positions) for positions in matched)
 
 
@@ -1485,6 +1562,10 @@ def auto_load_number_of_frames(stack_path: str) -> Optional[int]:
     """
     Automatically load the number of frames from a stack.
 
+    Kept for backward compatibility: delegates to
+    :func:`celldetective.utils.image_loaders.auto_load_number_of_frames`, so
+    that the frame count is the same everywhere.
+
     Parameters
     ----------
     stack_path : str
@@ -1493,75 +1574,25 @@ def auto_load_number_of_frames(stack_path: str) -> Optional[int]:
     Returns
     -------
     int or None
-        Number of frames, or None if failed.
+        Number of frames.
     """
-    from tifffile import imread, TiffFile
+    from celldetective.utils.image_loaders import (
+        auto_load_number_of_frames as _auto_load_number_of_frames,
+    )
 
-    if stack_path is None:
-        return None
-
-    stack_path = stack_path.replace("\\", "/")
-    n_channels = 1
-
-    with TiffFile(stack_path) as tif:
-        try:
-            tif_tags = {}
-            for tag in tif.pages[0].tags.values():
-                name, value = tag.name, tag.value
-                tif_tags[name] = value
-            img_desc = tif_tags["ImageDescription"]
-            attr = img_desc.split("\n")
-            n_channels = int(
-                attr[np.argmax([s.startswith("channels") for s in attr])].split("=")[-1]
-            )
-        except Exception as e:
-            logger.debug(f"Could not parse channel count from TIFF tags, defaulting to 1: {e}")
-        try:
-            nslices = int(
-                attr[np.argmax([s.startswith("frames") for s in attr])].split("=")[-1]
-            )
-            if nslices > 1:
-                len_movie = nslices
-            else:
-                raise ValueError("Single slice detected")
-        except (ValueError, IndexError, TypeError):
-            try:
-                frames = int(
-                    attr[np.argmax([s.startswith("slices") for s in attr])].split("=")[
-                        -1
-                    ]
-                )
-                len_movie = frames
-            except (ValueError, IndexError, TypeError):
-                pass
-
-    try:
-        del tif
-        del tif_tags
-        del img_desc
-    except NameError:
-        pass
-
-    if "len_movie" not in locals():
-        stack = imread(stack_path)
-        len_movie = len(stack)
-        if len_movie == n_channels and stack.ndim == 3:
-            len_movie = 1
-        if stack.ndim == 2:
-            len_movie = 1
-        del stack
-    gc.collect()
-
-    logger.info(f"Automatically detected stack length: {len_movie}...")
-
-    return len_movie if "len_movie" in locals() else None
+    return _auto_load_number_of_frames(stack_path)
 
 
 def locate_stack(
     position: str, prefix: Optional[str] = None, lazy: bool = False
 ) -> Union[np.ndarray, da.Array]:
     """
-    Locate and load an image stack.
+    Locate and load an image stack, shaped ``(T, Y, X, C)``.
+
+    Kept for backward compatibility: delegates to
+    :func:`celldetective.utils.image_loaders.locate_stack` and
+    :func:`celldetective.utils.image_loaders.locate_stack_lazy`, so that the
+    movie is read the same way everywhere.
 
     Parameters
     ----------
@@ -1571,67 +1602,20 @@ def locate_stack(
         Prefix of the stack file. By default, the movie prefix of the
         experiment of the position (``Aligned`` outside an experiment).
     lazy : bool, optional
-        If True, load lazily using dask. Default is False.
+        If True, load lazily using dask when the file allows it. Default is False.
 
     Returns
     -------
     ndarray or dask.array.Array
         Loaded stack.
     """
-    from tifffile import imread, memmap
-    import dask.array as da
-
-    if not position.endswith(os.sep):
-        position += os.sep
-
-    if prefix is None:
-        prefix = position_movie_prefix(position)
-    stack_path = glob(position + os.sep.join(["movie", movie_pattern(prefix)]))
-    if not stack_path:
-        raise FileNotFoundError(f"No movie with prefix {prefix} found...")
+    from celldetective.utils import image_loaders
 
     if lazy:
-        try:
-            stack = da.from_array(
-                memmap(stack_path[0].replace("\\", "/")), chunks=(1, None, None)
-            )
-        except ValueError:
-            logger.debug("Lazy memmap failed, falling back to eager load.")
-            stack = imread(stack_path[0].replace("\\", "/"))
-    else:
-        stack = imread(stack_path[0].replace("\\", "/"))
-
-    stack_length = auto_load_number_of_frames(stack_path[0])
-
-    if stack.ndim == 4:
-        if lazy:
-            stack = da.moveaxis(stack, 1, -1)
-        else:
-            stack = np.moveaxis(stack, 1, -1)
-    elif stack.ndim == 3:
-        if min(stack.shape) != stack_length:
-            channel_axis = np.argmin(stack.shape)
-            if channel_axis != (stack.ndim - 1):
-                if lazy:
-                    stack = da.moveaxis(stack, channel_axis, -1)
-                else:
-                    stack = np.moveaxis(stack, channel_axis, -1)
-            if lazy:
-                stack = stack[None, :, :, :]
-            else:
-                stack = stack[np.newaxis, :, :, :]
-        else:
-            if lazy:
-                stack = stack[:, :, :, None]
-            else:
-                stack = stack[:, :, :, np.newaxis]
-    elif stack.ndim == 2:
-        if lazy:
-            stack = stack[None, :, :, None]
-        else:
-            stack = stack[np.newaxis, :, :, np.newaxis]
-
-    return stack
+        stack = image_loaders.locate_stack_lazy(position, prefix=prefix)
+        if stack is not None:
+            return stack
+    return image_loaders.locate_stack(position, prefix=prefix)
 
 
 def locate_labels(
@@ -1816,715 +1800,3 @@ def locate_stack_and_labels(
         raise ValueError(f"The shape of the stack {stack.shape} does not match with the shape of the labels {labels.shape}")
 
     return stack, labels
-
-
-def load_tracking_data(
-    position: str, prefix: str = "Aligned", population: str = "target"
-) -> Tuple[pd.DataFrame, Union[np.ndarray, da.Array], Union[np.ndarray, da.Array]]:
-    """
-    Load tracking data, labels, and stack.
-
-    Parameters
-    ----------
-    position : str
-        Position directory path.
-    prefix : str, optional
-        Prefix of the stack file. Default is "Aligned".
-    population : str, optional
-        Population name. Default is "target".
-
-    Returns
-    -------
-    tuple
-        (trajectories, labels, stack).
-    """
-    import pandas as pd
-
-    position = position.replace("\\", "/")
-    if population.lower() == "target" or population.lower() == "targets":
-        trajectories = pd.read_csv(
-            position + os.sep.join(["output", "tables", "trajectories_targets.csv"])
-        )
-    elif population.lower() == "effector" or population.lower() == "effectors":
-        trajectories = pd.read_csv(
-            position + os.sep.join(["output", "tables", "trajectories_effectors.csv"])
-        )
-    else:
-        trajectories = pd.read_csv(
-            position
-            + os.sep.join(["output", "tables", f"trajectories_{population}.csv"])
-        )
-
-    stack, labels = locate_stack_and_labels(
-        position, prefix=prefix, population=population
-    )
-
-    return trajectories, labels, stack
-
-
-def get_position_table(
-    pos: str, population: str, return_path: bool = False
-) -> Union[Optional[pd.DataFrame], Tuple[Optional[pd.DataFrame], str]]:
-    """
-    Retrieves the data table for a specified population at a given position.
-
-    Parameters
-    ----------
-    pos : str
-        Position directory path.
-    population : str
-        Population name.
-    return_path : bool, optional
-        If True, return the path to the table as well. Default is False.
-
-    Returns
-    -------
-    DataFrame or tuple
-        The data table, or (table, path) if return_path is True.
-    """
-    import pandas as pd
-
-    if not pos.endswith(os.sep):
-        table = os.sep.join([pos, "output", "tables", f"trajectories_{population}.csv"])
-    else:
-        table = pos + os.sep.join(
-            ["output", "tables", f"trajectories_{population}.csv"]
-        )
-
-    if os.path.exists(table):
-        try:
-            df_pos = pd.read_csv(table, low_memory=False)
-        except Exception as e:
-            logger.error(f"{e}")
-            df_pos = None
-    else:
-        df_pos = None
-
-    if return_path:
-        return df_pos, table
-    else:
-        return df_pos
-
-
-def relabel_segmentation_lazy(
-    labels: da.Array,
-    df: pd.DataFrame,
-    column_labels: Dict[str, str] = {
-        "track": "TRACK_ID",
-        "frame": "FRAME",
-        "label": "class_id",
-    },
-) -> da.Array:
-    """
-    Relabel segmentation lazily using dask.
-
-    Parameters
-    ----------
-    labels : dask.array.Array
-        Label array.
-    df : DataFrame
-        Tracking data.
-    column_labels : dict, optional
-        Mapping of column names. Default provided.
-
-    Returns
-    -------
-    dask.array.Array
-        Relabeled segmentation.
-    """
-    import dask
-    import dask.array as da
-    import pandas as pd
-
-    df = df.copy()  # Ensure we don't modify the original
-
-    indices = list(range(labels.shape[0]))
-
-    def relabel_frame(
-        frame_data: np.ndarray, frame_idx: int, df_subset: pd.DataFrame
-    ) -> np.ndarray:
-        """
-        Relabel a single frame.
-
-        Parameters
-        ----------
-        frame_data : ndarray
-            Frame data.
-        frame_idx : int
-            Frame index.
-        df_subset : DataFrame
-            Subset of tracking data for this frame.
-
-        Returns
-        -------
-        ndarray
-            Relabeled frame.
-        """
-
-        # frame_data is np.ndarray (Y, X)
-        if frame_data is None:
-            return np.zeros((10, 10))  # Should not happen
-
-        new_frame = np.zeros_like(frame_data)
-
-        # Get tracks in this frame
-        if "FRAME" in df_subset:
-            cells = df_subset.loc[
-                df_subset["FRAME"] == frame_idx, ["TRACK_ID", "class_id"]
-            ].values
-        else:
-            # If df_subset is just for this frame
-            cells = df_subset[["TRACK_ID", "class_id"]].values
-
-        tracks_at_t = cells[:, 0]
-        identities = cells[:, 1]
-
-        unique_labels = np.unique(frame_data)
-        if 0 in unique_labels:
-            unique_labels = unique_labels[unique_labels != 0]
-
-        for lbl in unique_labels:
-            if lbl in identities:
-                # It is tracked
-                if len(tracks_at_t[identities == lbl]) > 0:
-                    track_id = tracks_at_t[identities == lbl][0]
-                else:
-                    # Should not happen if logic is correct
-                    track_id = 900000000 + frame_idx * 10000 + lbl
-            else:
-                # Untracked - generate deterministic ID
-                track_id = 900000000 + frame_idx * 10000 + lbl
-
-            new_frame[frame_data == lbl] = track_id
-
-        return new_frame
-
-    grouped = df.groupby(column_labels["frame"])
-    map_frame_tracks = {
-        k: v[[column_labels["track"], column_labels["label"]]] for k, v in grouped
-    }
-
-    lazy_frames = []
-    for t in range(labels.shape[0]):
-
-        frame_tracks = map_frame_tracks.get(
-            t, pd.DataFrame(columns=[column_labels["track"], column_labels["label"]])
-        )
-
-        d_frame = dask.delayed(relabel_frame)(labels[t], t, frame_tracks)
-
-        lazy_frames.append(
-            da.from_delayed(d_frame, shape=labels.shape[1:], dtype=labels.dtype)
-        )
-
-    return da.stack(lazy_frames)
-
-
-def tracks_to_btrack(
-    df: pd.DataFrame, exclude_nans: bool = False
-) -> Tuple[np.ndarray, Dict[str, np.ndarray], Dict[str, Any]]:
-    """
-    Converts a dataframe of tracked objects into the bTrack output format.
-
-    Parameters
-    ----------
-    df : DataFrame
-        Tracking data.
-    exclude_nans : bool, optional
-        If True, exclude NaN values. Default is False.
-
-    Returns
-    -------
-    tuple
-        (data, properties, graph).
-    """
-    graph = {}
-    if exclude_nans:
-        df = df.dropna(subset="class_id")
-        df = df.dropna(subset="TRACK_ID")
-
-    # Avoid modifying original df if possible, but here we add columns
-    df = df.copy()
-
-    df["z"] = 0.0
-    data = df[["TRACK_ID", "FRAME", "z", "POSITION_Y", "POSITION_X"]].to_numpy()
-
-    df["dummy"] = False
-    prop_cols = ["FRAME", "state", "generation", "root", "parent", "dummy", "class_id"]
-    # Check which cols exist
-    existing_cols = [c for c in prop_cols if c in df.columns]
-
-    properties = {}
-    for col in existing_cols:
-        properties.update({col: df[col].to_numpy()})
-
-    return data, properties, graph
-
-
-def tracks_to_napari(
-    df: pd.DataFrame, exclude_nans: bool = False
-) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Dict[str, Any]]:
-    """
-    Convert tracks to Napari format.
-
-    Parameters
-    ----------
-    df : DataFrame
-        Tracking data.
-    exclude_nans : bool, optional
-        If True, exclude NaN values. Default is False.
-
-    Returns
-    -------
-    tuple
-        (vertices, tracks, properties, graph).
-    """
-    data, properties, graph = tracks_to_btrack(df, exclude_nans=exclude_nans)
-    vertices = data[:, [1, -2, -1]]
-    if data.shape[1] == 4:
-        tracks = data
-    else:
-        tracks = data[:, [0, 1, 3, 4]]
-    return vertices, tracks, properties, graph
-
-
-def relabel_segmentation(
-    labels: np.ndarray,
-    df: pd.DataFrame,
-    exclude_nans: bool = True,
-    column_labels: Dict[str, str] = {
-        "track": "TRACK_ID",
-        "frame": "FRAME",
-        "y": "POSITION_Y",
-        "x": "POSITION_X",
-        "label": "class_id",
-    },
-    threads: int = 1,
-    dialog: Any = None,
-) -> np.ndarray:
-    """
-    Relabel segmentation based on tracking data.
-
-    Parameters
-    ----------
-    labels : ndarray
-        Label array.
-    df : DataFrame
-        Tracking data.
-    exclude_nans : bool, optional
-        If True, exclude NaN values. Default is True.
-    column_labels : dict, optional
-        Mapping of column names. Default provided.
-    threads : int, optional
-        Number of threads to use. Default is 1.
-    dialog : QProgressDialog, optional
-        Progress dialog to update. Default is None.
-
-    Returns
-    -------
-    ndarray
-        Relabeled segmentation.
-    """
-    import threading
-    import concurrent.futures
-    from tqdm import tqdm
-
-    n_threads = threads
-    df = df.sort_values(by=[column_labels["track"], column_labels["frame"]])
-    if exclude_nans:
-        df = df.dropna(subset=[column_labels["label"]])
-
-    new_labels = np.zeros_like(labels)
-    shared_data = {"s": 0}
-    _lock = threading.Lock()
-
-    if dialog:
-        from PyQt5.QtWidgets import QApplication
-
-        dialog.setLabelText(f"Relabeling masks (using {n_threads} threads)...")
-        QApplication.processEvents()
-
-    def rewrite_labels(indices: List[int]) -> None:
-        """
-        Rewrite labels for a chunk of frames.
-
-        Parameters
-        ----------
-        indices : list
-            List of frame indices to process.
-        """
-
-        all_track_ids = df[column_labels["track"]].dropna().unique()
-
-        for t in tqdm(indices):
-
-            f = int(t)
-            cells = df.loc[
-                df[column_labels["frame"]] == f,
-                [column_labels["track"], column_labels["label"]],
-            ].to_numpy()
-            tracks_at_t = list(cells[:, 0])
-            identities = list(cells[:, 1])
-
-            labels_at_t = list(np.unique(labels[f]))
-            if 0 in labels_at_t:
-                labels_at_t.remove(0)
-            labels_not_in_df = [lbl for lbl in labels_at_t if lbl not in identities]
-            for lbl in labels_not_in_df:
-                with _lock:  # Synchronize access to `shared_data["s"]`
-                    track_id = max(all_track_ids) + shared_data["s"]
-                    shared_data["s"] += 1
-                tracks_at_t.append(track_id)
-                identities.append(lbl)
-
-            # exclude NaN
-            tracks_at_t = np.array(tracks_at_t)
-            identities = np.array(identities)
-
-            tracks_at_t = tracks_at_t[identities == identities]
-            identities = identities[identities == identities]
-
-            for k in range(len(identities)):
-
-                # need routine to check values from labels not in class_id of this frame and add new track id
-
-                loc_i, loc_j = np.where(labels[f] == identities[k])
-                track_id = tracks_at_t[k]
-
-                if track_id == track_id:
-                    new_labels[f, loc_i, loc_j] = round(track_id)
-
-    # Multithreading
-    indices = list(df[column_labels["frame"]].dropna().unique())
-    chunks = np.array_split(indices, n_threads)
-
-    if dialog:
-        dialog.setRange(0, len(chunks))
-        dialog.setValue(0)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
-
-        results = executor.map(rewrite_labels, chunks)
-        try:
-            for i, return_value in enumerate(results):
-                if dialog:
-                    dialog.setValue(i + 1)
-                    QApplication.processEvents()
-        except Exception as e:
-            logger.error(f"Exception in relabel_segmentation: {e}")
-
-    return new_labels
-
-
-def _view_on_napari(
-    tracks: Optional[np.ndarray] = None,
-    stack: Optional[np.ndarray] = None,
-    labels: Optional[np.ndarray] = None,
-    track_props: Optional[Dict[str, Any]] = None,
-    track_graph: Optional[Dict[str, Any]] = None,
-    dialog: Any = None,
-    widget_adder: Optional[callable] = None,
-) -> None:
-    """
-    View data on Napari.
-
-    Parameters
-    ----------
-    tracks : ndarray, optional
-        Tracks data. Default is None.
-    stack : ndarray, optional
-        Image stack. Default is None.
-    labels : ndarray, optional
-        Labels array. Default is None.
-    track_props : dict, optional
-        Track properties. Default is None.
-    track_graph : dict, optional
-        Track graph. Default is None.
-    dialog : QDialog, optional
-        Dialog to close after showing viewer. Default is None.
-    widget_adder : callable, optional
-        Function to add widgets to the viewer. Default is None.
-    """
-    import napari
-
-    viewer = napari.Viewer()
-    if stack is not None:
-        contrast_limits = _get_contrast_limits(stack)
-        viewer.add_image(
-            stack,
-            channel_axis=-1,
-            colormap=["gray"] * stack.shape[-1],
-            contrast_limits=contrast_limits,
-        )
-    if labels is not None:
-        viewer.add_labels(labels, name="segmentation", opacity=0.4)
-    if tracks is not None:
-        viewer.add_tracks(
-            tracks, properties=track_props, graph=track_graph, name="tracks"
-        )
-
-    if widget_adder is not None:
-        widget_adder(viewer)
-
-    if dialog is not None:
-        dialog.close()
-
-    viewer.show(block=True)
-
-
-def view_tracks_in_napari(
-    position: str,
-    population: str,
-    stack: Optional[np.ndarray] = None,
-    labels: Optional[np.ndarray] = None,
-    relabel: bool = True,
-    flush_memory: bool = True,
-    threads: int = 1,
-    lazy: bool = False,
-    dialog: Any = None,
-) -> Optional[bool]:
-    """
-    View tracks in Napari for a given position and population.
-
-    Parameters
-    ----------
-    position : str
-        Position directory path.
-    population : str
-        Population name.
-    stack : ndarray, optional
-        Image stack. Default is None.
-    labels : ndarray, optional
-        Labels array. Default is None.
-    relabel : bool, optional
-        If True, relabel segmentation. Default is True.
-    flush_memory : bool, optional
-        If True, flush memory. Default is True.
-    threads : int, optional
-        Number of threads. Default is 1.
-    lazy : bool, optional
-        If True, use lazy loading. Default is False.
-    dialog : QDialog, optional
-        Progress dialog. Default is None.
-
-    Returns
-    -------
-    bool or None
-        True if successful, None if failed.
-    """
-    df, df_path = get_position_table(position, population=population, return_path=True)
-    if df is None:
-        logger.error("Please compute trajectories first... Abort...")
-        return None
-    shared_data = {
-        "df": df,
-        "path": df_path,
-        "position": position,
-        "population": population,
-        "selected_frame": None,
-    }
-
-    if (labels is not None) * relabel:
-        logger.info("Replacing the cell mask labels with the track ID...")
-        if dialog:
-            dialog.setLabelText("Relabeling masks (this may take a while)...")
-            from PyQt5.QtWidgets import QApplication
-
-            QApplication.processEvents()
-
-        if lazy:
-            labels = relabel_segmentation_lazy(labels, df)
-        else:
-            labels = relabel_segmentation(
-                labels, df, exclude_nans=True, threads=threads, dialog=dialog
-            )
-
-    if stack is not None and labels is not None:
-        if len(stack) != len(labels):
-            logger.warning("Stack and labels have different lengths...")
-
-    vertices, tracks, properties, graph = tracks_to_napari(df, exclude_nans=True)
-
-    def add_export_widget(viewer: napari.Viewer) -> None:
-        """
-        Add export widget to viewer.
-
-        Parameters
-        ----------
-        viewer : napari.Viewer
-            Napari viewer instance.
-        """
-        from magicgui import magicgui
-
-        def export_modifications():
-            """
-            Export modifications made in the viewer.
-            """
-            # Lazy import to avoid circular dependency or heavy load
-            from celldetective.utils import velocity_per_track
-            from celldetective.gui.gui_utils import show_info
-
-            # Using shared_data captured from closure
-            _df = shared_data["df"]
-            _pos = shared_data["position"]
-            _pop = shared_data["population"]
-
-            # Simple simulation of original logic
-            logger.info("Exporting modifications...")
-
-            # We would need to implement the full logic here or verify exports work.
-            # Assuming basic export for now.
-            logger.info("Modifications exported (mock implementation for restoration).")
-            show_info("Export successful (Restored Plugin)")
-
-        viewer.window.add_dock_widget(
-            magicgui(export_modifications, call_button="Export modifications"),
-            area="right",
-            name="Export",
-        )
-
-    _view_on_napari(
-        tracks=tracks,
-        stack=stack,
-        labels=labels,
-        track_props=properties,
-        track_graph=graph,
-        dialog=dialog,
-        widget_adder=add_export_widget,
-    )
-    return True
-
-
-def control_tracking_table(
-    position: str,
-    calibration: float = 1.0,
-    prefix: str = "Aligned",
-    population: str = "target",
-    column_labels: Dict[str, str] = {
-        "track": "TRACK_ID",
-        "frame": "FRAME",
-        "y": "POSITION_Y",
-        "x": "POSITION_X",
-        "label": "class_id",
-    },
-) -> None:
-    """
-    Control tracking table by viewing in Napari.
-
-    Parameters
-    ----------
-    position : str
-        Position directory path.
-    calibration : float, optional
-        Spatial calibration factor. Default is 1.
-    prefix : str, optional
-        Prefix of the stack file. Default is "Aligned".
-    population : str, optional
-        Population name. Default is "target".
-    column_labels : dict, optional
-        Mapping of column names. Default provided.
-    """
-    position = position.replace("\\", "/")
-
-    tracks, labels, stack = load_tracking_data(
-        position, prefix=prefix, population=population
-    )
-    if tracks is not None:
-        tracks = tracks.loc[
-            :,
-            [
-                column_labels["track"],
-                column_labels["frame"],
-                column_labels["y"],
-                column_labels["x"],
-            ],
-        ].to_numpy()
-        tracks[:, -2:] /= calibration
-    _view_on_napari(tracks, labels=labels, stack=stack)
-
-
-def auto_correct_masks(
-    masks: np.ndarray,
-    bbox_factor: float = 1.75,
-    min_area: int = 9,
-    fill_labels: bool = False,
-) -> np.ndarray:
-    """
-    Auto-correct masks by removing small objects and filling holes.
-
-    Parameters
-    ----------
-    masks : ndarray
-        Input masks.
-    bbox_factor : float, optional
-        Bounding box factor for splitting merged objects. Default is 1.75.
-    min_area : int, optional
-        Minimum area for objects. Default is 9.
-    fill_labels : bool, optional
-        If True, fill holes in labels. Default is False.
-
-    Returns
-    -------
-    ndarray
-        Corrected masks.
-    """
-    from skimage.measure import regionprops_table, label
-    import pandas as pd
-
-    if masks.ndim != 2:
-        return masks
-
-    # Avoid negative mask values
-    masks[masks < 0] = np.abs(masks[masks < 0])
-
-    props = pd.DataFrame(
-        regionprops_table(masks, properties=("label", "area", "area_bbox"))
-    )
-    max_lbl = props["label"].max() if not props.empty else 0
-    corrected_lbl = masks.copy()
-
-    for cell in props["label"].unique():
-
-        bbox_area = props.loc[props["label"] == cell, "area_bbox"].values
-        area = props.loc[props["label"] == cell, "area"].values
-
-        if len(bbox_area) > 0 and len(area) > 0:
-            if bbox_area[0] > bbox_factor * area[0]:
-
-                lbl = masks == cell
-                lbl = lbl.astype(int)
-
-                relabelled = label(lbl, connectivity=2)
-                relabelled += max_lbl
-                relabelled[lbl == 0] = 0
-
-                corrected_lbl[relabelled != 0] = relabelled[relabelled != 0]
-
-                if relabelled.max() > max_lbl:
-                    max_lbl = relabelled.max()
-
-    # Second routine to eliminate objects too small
-    props2 = pd.DataFrame(
-        regionprops_table(corrected_lbl, properties=("label", "area", "area_bbox"))
-    )
-    for cell in props2["label"].unique():
-        area = props2.loc[props2["label"] == cell, "area"].values
-        lbl = corrected_lbl == cell
-        if len(area) > 0 and area[0] < min_area:
-            corrected_lbl[lbl] = 0
-
-    # Reorder labels
-    label_ids = np.unique(corrected_lbl)[1:]
-    clean_labels = corrected_lbl.copy()
-
-    for k, lbl in enumerate(label_ids):
-        clean_labels[corrected_lbl == lbl] = k + 1
-
-    clean_labels = clean_labels.astype(int)
-
-    if fill_labels:
-        from stardist import fill_label_holes
-
-        clean_labels = fill_label_holes(clean_labels)
-
-    return clean_labels

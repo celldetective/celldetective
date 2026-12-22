@@ -1,6 +1,5 @@
 import json
 import os
-from glob import glob
 
 import numpy as np
 from PyQt5.QtCore import QSize, Qt
@@ -23,7 +22,11 @@ from celldetective.gui.base.control_panel_block import ControlPanelBlock
 from celldetective.gui.base.styles import Styles
 from celldetective.gui.base.help_panel import HelpButton, open_help, open_help_menu
 from celldetective.gui.gui_utils import generic_message
-from celldetective.preprocessing import already_corrected_movies, first_step_outputs
+from celldetective.preprocessing import (
+    CORRECTED_PREFIX,
+    already_corrected_movies,
+    first_step_outputs,
+)
 from celldetective.gui.layouts import (
     BackgroundFitCorrectionLayout,
     BackgroundModelFreeCorrectionLayout,
@@ -31,7 +34,10 @@ from celldetective.gui.layouts import (
     ProtocolDesignerLayout,
     RegistrationOptionsLayout,
 )
-from celldetective.utils.experiment import extract_experiment_channels
+from celldetective.utils.experiment import (
+    extract_experiment_channels,
+    get_position_movie_path,
+)
 from celldetective import get_logger
 
 logger = get_logger(__name__)
@@ -225,21 +231,29 @@ class PreprocessingPanel(ControlPanelBlock, Styles):
 
         steps = []
         for k, correction_protocol in enumerate(corrections):
-            title = CORRECTION_TITLES[correction_protocol["correction_type"]]
+            correction_type = correction_protocol["correction_type"]
+            title = CORRECTION_TITLES[correction_type]
             logger.info(f"Step {k + 1}: {title}; {correction_protocol=}")
             step = {
                 "exp_dir": self.exp_dir,
                 "well_option": well_option,
                 "position_option": position_option,
-                # For the log after the first: source_stacks selects what the step reads.
-                "movie_prefix": "Corrected" if k > 0 else None,
-                "export_prefix": None if k > 0 else "Corrected",
+                "movie_prefix": None,
+                "export_prefix": CORRECTED_PREFIX,
                 "export": True,
                 "return_stacks": False,
-                "source_stacks": source_stacks if k > 0 else None,
+                "source_stacks": None,
                 "step_title": title,
             }
-            if correction_protocol["correction_type"] in ("model-free", "fit"):
+            if k > 0:
+                # Read and overwrite the output of the first step. The movie prefix is only for
+                # the log: source_stacks selects what the step reads.
+                step.update(
+                    movie_prefix=CORRECTED_PREFIX,
+                    export_prefix=None,
+                    source_stacks=source_stacks,
+                )
+            if correction_type in ("model-free", "fit"):
                 step["activation_protocol"] = [["gauss", 2], ["std", 4]]
             step.update(correction_protocol)
             steps.append(step)
@@ -309,12 +323,11 @@ class PreprocessingPanel(ControlPanelBlock, Styles):
         """
 
         logger.info(f"{self.parent_window.pos}")
-        movies = glob(
-            self.parent_window.pos
-            + os.sep.join(["movie", f"{self.parent_window.movie_prefix}*.tif"])
+        stack_path = get_position_movie_path(
+            self.parent_window.pos, self.parent_window.movie_prefix
         )
 
-        if len(movies) == 0:
+        if stack_path is None:
             msgBox = QMessageBox()
             msgBox.setIcon(QMessageBox.Warning)
             msgBox.setText("Please select a position containing a movie...")
@@ -325,7 +338,7 @@ class PreprocessingPanel(ControlPanelBlock, Styles):
                 self.current_stack = None
                 return None
         else:
-            self.current_stack = movies[0]
+            self.current_stack = stack_path
 
     def help_background(self):
         """

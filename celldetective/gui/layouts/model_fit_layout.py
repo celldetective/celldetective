@@ -400,21 +400,13 @@ class PreviewWorker(QThread):
     def run(self):
         """Run the preview worker."""
         try:
+            # The options of the correction as they are, so that the preview matches the run.
+            options = dict(self.process_args)
             result = correct_background_model(
-                experiment=self.process_args["exp_dir"],
-                well_option=self.process_args["well_option"],
-                position_option=self.process_args["position_option"],
-                target_channel=self.process_args["target_channel"],
-                model=self.process_args["model"],
-                threshold_on_std=self.process_args["threshold_on_std"],
-                operation=self.process_args["operation"],
-                clip=self.process_args["clip"],
+                options.pop("exp_dir"),
+                **options,
                 export=False,
                 return_stacks=True,
-                activation_protocol=self.process_args["activation_protocol"],
-                downsample=self.process_args["downsample"],
-                subset_indices=self.process_args["subset_indices"],
-                offset=self.process_args["offset"],
                 show_progress_per_well=False,
                 show_progress_per_pos=False,
             )

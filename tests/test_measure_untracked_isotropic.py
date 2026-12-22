@@ -31,14 +31,14 @@ def _disk(center):
     return (yy - center[0]) ** 2 + (xx - center[1]) ** 2 <= RADIUS**2
 
 
-def _write_experiment(tmp_path, table=None):
+def _write_experiment(tmp_path, table=None, dtype=np.float32, background=0, **options):
     exp_dir = tmp_path / "exp"
     pos = exp_dir / "W1" / "100"
     for sub in ("movie", "labels_targets", "output/tables"):
         (pos / sub).mkdir(parents=True)
     (exp_dir / "configs").mkdir()
 
-    frame = np.zeros((SIZE, SIZE), dtype=np.float32)
+    frame = np.full((SIZE, SIZE), background, dtype=dtype)
     labels = np.zeros((SIZE, SIZE), dtype=np.uint16)
     for i, (center, value) in enumerate(CELLS, start=1):
         frame[_disk(center)] = value
@@ -61,6 +61,7 @@ def _write_experiment(tmp_path, table=None):
         "intensity_measurement_radii": [3, [8, 12]],
         "isotropic_operations": ["mean"],
         "clear_previous": False,
+        **options,
     }
     (exp_dir / "configs" / "measurement_instructions_targets.json").write_text(
         json.dumps(instructions)
@@ -98,6 +99,96 @@ def _check_isotropic_columns(df):
 
 def test_measured_before_tracking(tmp_path):
     _check_isotropic_columns(_measure(_write_experiment(tmp_path)))
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32])
+def test_background_correction_reaches_the_isotropic_measurements(tmp_path, dtype):
+    correction = dict(
+        correction_type="fit",
+        target_channel="brightfield_channel",
+        threshold_on_std=1e6,
+        operation="subtract",
+        model="plane",
+        clip=False,
+    )
+    pos = _write_experiment(tmp_path, dtype=dtype, background_correction=[correction])
+
+    df = _measure(pos)
+
+    # The fitted plane is above 0: both measurements are below the raw intensity.
+    raw = df["class_id"].map({i: v for i, (_, v) in enumerate(CELLS, start=1)})
+    assert (df["brightfield_channel_mean"] < raw - 1).all()
+    np.testing.assert_allclose(
+        df["brightfield_channel_circle_3_mean"], df["brightfield_channel_mean"], atol=5
+    )
+
+
+def test_background_correction_leaves_the_spots_the_image_as_loaded(tmp_path, monkeypatch):
+    received = []
+    monkeypatch.setattr(
+        "celldetective.measure._run_spot_detection",
+        lambda img, *args: received.append(img.dtype),
+    )
+    correction = dict(
+        correction_type="fit",
+        target_channel="brightfield_channel",
+        threshold_on_std=1e6,
+        operation="subtract",
+        model="plane",
+        clip=False,
+    )
+    spots = dict(channel="brightfield_channel", diameter=5, threshold=0.1)
+
+    _measure(
+        _write_experiment(
+            tmp_path,
+            dtype=np.uint16,
+            background_correction=[correction],
+            spot_detection=spots,
+        )
+    )
+
+    # The detection scales an integer image: its threshold depends on the type.
+    assert received == [np.uint16] * FRAMES
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32])
+@pytest.mark.parametrize("with_fit", [False, True])
+def test_isotropic_measurements_leave_out_the_local_correction(tmp_path, dtype, with_fit):
+    local = dict(
+        correction_type="local",
+        target_channel="brightfield_channel",
+        distance=3,
+        model="mean",
+        operation="subtract",
+        clip=False,
+    )
+    fit = dict(
+        correction_type="fit",
+        target_channel="brightfield_channel",
+        threshold_on_std=1e6,
+        operation="subtract",
+        model="plane",
+        clip=False,
+    )
+    others = [fit] if with_fit else []
+    iso = ["brightfield_channel_circle_3_mean", "brightfield_channel_ring_8_12_mean"]
+
+    def measured(name, corrections):
+        return _measure(
+            _write_experiment(
+                tmp_path / name, dtype=dtype, background=100, background_correction=corrections
+            )
+        )
+
+    without = measured("a", others or None)
+    with_local = measured("b", others + [local])
+
+    pd.testing.assert_frame_equal(with_local[iso], without[iso])
+    # The cells themselves are corrected.
+    assert not np.allclose(
+        with_local["brightfield_channel_mean"], without["brightfield_channel_mean"]
+    )
 
 
 def test_static_table_without_track_id(tmp_path):
