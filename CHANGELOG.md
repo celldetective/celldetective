@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It now defaults to `None`, which keeps the type on disk, as before.
 
 ### Fixed
+- Windows: the software could crash without a message after the threshold segmentation
+  window, the measurement or pair annotators, or the measurement settings were closed. Qt
+  kept a pointer to some of their freed widgets, which Windows then read for its
+  accessibility tools.
 - Local background correction at measurement time: a cell enclosed by others, with no
   surroundings to measure, gets NaN instead of stopping the measurement. A frame where the
   correction leaves every cell NaN no longer keeps the values of an earlier measurement,

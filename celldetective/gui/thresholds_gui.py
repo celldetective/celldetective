@@ -38,7 +38,7 @@ from celldetective.gui.gui_utils import color_from_class
 from celldetective.gui.base.help_panel import HelpButton, open_help
 from celldetective.gui.base.figure_canvas import FigureCanvas
 from celldetective.gui.base.threads import start_tracked, stop_thread
-from celldetective.gui.base.utils import is_alive
+from celldetective.gui.base.utils import disconnect_slots, is_alive
 from celldetective.gui.viewers.threshold_viewer import ThresholdedStackVisualizer
 from celldetective.utils.image_loaders import load_frames
 
@@ -994,11 +994,7 @@ class ThresholdConfigWizard(CelldetectiveMainWindow):
             p.setEnabled(False)
 
         for i in range(2):
-            try:
-                self.features_cb[i].disconnect()
-            except TypeError:
-                # No connections to disconnect
-                pass
+            disconnect_slots(self.features_cb[i].currentTextChanged)
             self.features_cb[i].clear()
 
         self.property_query_le.setText("")
