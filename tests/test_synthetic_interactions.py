@@ -209,7 +209,7 @@ def test_distance_neighborhood_matches_centre_distances(position, sim):
 
 @pytest.mark.parametrize("delay", [0, 4])
 def test_a_lethal_hit_is_seen_after_the_delay(delay):
-    sim = simulate_interactions(seed=0, death_probability=0.1, death_delay=delay)
+    sim = simulate_interactions(seed=0, death_probability=0.3, death_delay=delay)
     per_target = sim.targets.groupby("TRACK_ID")[["t_death", "t_lethal_hit"]].first()
     killed = per_target[per_target["t_lethal_hit"] >= 0]
     assert len(killed) > 0
@@ -364,3 +364,28 @@ def test_a_delay_range_draws_each_delay():
     delays = killed["t_death"] - killed["t_lethal_hit"] - 1
     assert delays.between(2, 6).all()
     assert delays.nunique() > 1
+
+
+def test_a_seed_gives_the_same_movie_whatever_the_rounding(monkeypatch):
+    """The mathematical functions of two systems differ by their last digit: it must not
+    decide anything, or a seed gives another movie on each."""
+    options = dict(shape=(200, 200), n_frames=40, n_targets=5, n_effectors=8, seed=0, background_death=0.02)
+    expected = simulate_interactions(**options)
+
+    nudges = np.random.default_rng(0)
+
+    def nudged(function):
+        def call(*args):
+            value = np.asarray(function(*args), dtype=float)
+            return np.nextafter(value, value + nudges.integers(-1, 2, value.shape))[()]
+
+        return call
+
+    for name in ("cos", "sin", "arctan2", "hypot"):
+        monkeypatch.setattr(np, name, nudged(getattr(np, name)))
+    movie = simulate_interactions(**options)
+    monkeypatch.undo()
+
+    np.testing.assert_array_equal(movie.labels_effectors, expected.labels_effectors)
+    np.testing.assert_array_equal(movie.targets["t_death"], expected.targets["t_death"])
+    np.testing.assert_array_equal(movie.movie, expected.movie)

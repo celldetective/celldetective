@@ -45,6 +45,8 @@ DEATH_CHANNEL = "dead_nuclei_channel"
 # masks overlap; free effectors keep this margin away from every target.
 _DOCK_OVERLAP = 2.0
 _FREE_MARGIN = 3.0
+# Slack on the distances kept between cells, far above rounding and far below a pixel.
+_TOLERANCE = 1e-6
 
 
 @dataclass
@@ -487,8 +489,11 @@ def simulate_interactions(
                 continue
 
             def valid(p: np.ndarray) -> bool:
-                return bool(np.all(np.hypot(*(centres - p).T) >= free_d)) and all(
-                    np.hypot(*(p - q)) >= sep for q in placed
+                # The moves above put effectors at exactly these distances: without the
+                # tolerance, the rounding of the system would decide, and with it the
+                # rest of the movie of a seed.
+                return bool(np.all(np.hypot(*(centres - p).T) >= free_d - _TOLERANCE)) and all(
+                    np.hypot(*(p - q)) >= sep - _TOLERANCE for q in placed
                 )
 
             if not valid(e.pos):
@@ -500,7 +505,8 @@ def simulate_interactions(
                 ]
                 ok = [c for c in candidates if valid(c)]
                 if ok:
-                    e.pos = min(ok, key=lambda c: np.hypot(*(c - e.pos)))
+                    # Rounded: two of them are often as close, one on each side.
+                    e.pos = min(ok, key=lambda c: round(float(np.hypot(*(c - e.pos))), 6))
                     e.heading += rng.normal(np.pi / 2, 0.5)
             placed.append(e.pos)
 

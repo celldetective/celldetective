@@ -326,8 +326,8 @@ def test_episode_outcomes_alignments():
 SHAPE = (320, 320)
 
 
-def movie_position(folder, **deaths):
-    sim = simulate_interactions(shape=SHAPE, n_frames=60, n_targets=16, n_effectors=16, seed=0, **deaths)
+def movie_position(folder, seed=0, **deaths):
+    sim = simulate_interactions(shape=SHAPE, n_frames=60, n_targets=16, n_effectors=16, seed=seed, **deaths)
     pos = ti.write_position(folder, sim)
     for d in (0, 2):
         ti.compute_contact_neighborhood_at_position(
@@ -365,13 +365,20 @@ def test_contact_independent_deaths_do_not(null):
 
 @pytest.fixture(scope="module")
 def delayed(tmp_path_factory):
-    return movie_position(tmp_path_factory.mktemp("delayed") / "Exp", death_probability=0.08, death_delay=4)
+    """Three movies pooled: one alone holds some ten deaths, and its hazard ratio peaks
+    a frame or so away from the delay in about one movie out of six."""
+    folder = tmp_path_factory.mktemp("delayed")
+    references = []
+    for seed in range(3):
+        _, _, reference = movie_position(folder / f"Exp{seed}", seed=seed, death_probability=0.08, death_delay=4)
+        references.append(reference.assign(position=f"movie{seed}"))
+    return pd.concat(references, ignore_index=True)
 
 
 def test_the_lag_of_the_hazard_finds_the_delay_of_the_deaths(delayed):
     """A death seen 4 frames after its lethal contact is explained by the
     contact 4 frames earlier: the hazard ratio peaks at that lag."""
-    _, _, reference = delayed
+    reference = delayed
     scan = fit_hazard_per_lag(reference, [NB], "death", ["in_contact"], range(9), penalizer=0.5)
     assert list(scan["lag"]) == list(range(9))
     peak = peak_lag(scan)
@@ -387,7 +394,7 @@ def test_the_lag_of_the_hazard_finds_the_delay_of_the_deaths(delayed):
 def test_the_range_of_delays_holds_the_delay(delayed):
     """Deaths seen 4 frames after the lethal contact: the 95% region of the
     range of delays holds [4, 4]."""
-    _, _, reference = delayed
+    reference = delayed
     surface = fit_delay_range(reference, NB, "death", 8, penalizer=0.5)
     assert len(surface) == 9 * 10 // 2 and surface["delta"].max() == 0
     assert surface.set_index(["lo", "hi"]).loc[(4, 4), "in_region"]
@@ -401,7 +408,7 @@ def test_the_range_of_delays_holds_the_delay(delayed):
 
 
 def test_a_lag_scan_over_neighborhoods_and_its_misuse(delayed):
-    _, _, reference = delayed
+    reference = delayed
     neighborhoods = [NB, NB.replace("_0_px", "_2_px")]
     scan = fit_hazard_per_lag(reference, neighborhoods, "death", ["in_contact", "cumulative_contact"], [3, 4],
                               penalizer=0.5)
