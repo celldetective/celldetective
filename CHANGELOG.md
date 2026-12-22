@@ -7,7 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The fit and local background corrections take the camera black level, as the
+  model-free correction does: a division gives `(image - offset) / (background - offset)`,
+  and a subtraction is unchanged, so the field is only available for a division, or for
+  a model-free correction optimized for each frame. The offset defaults to 0 in the
+  interface, and also applies to a fit correction at measurement time. A local division by a background that
+  is not positive gives NaN.
+
 ### Changed
+- A list of preprocessing corrections runs in one progress window, as the process
+  panel does, instead of one per correction. The status names the step, and the top
+  bar shows the progress over the whole list.
+- Stack registration flattens the registration channel before the correlation, by
+  subtracting a Gaussian blur of 20 pixels. Uneven illumination, fixed to the camera,
+  made it underestimate the drift of faint structures. The shifts of existing workflows
+  can change slightly: set **Flatten** to `0` for the previous estimate. It adds to
+  the time per frame, about 0.75 s at 2048 px without downscaling.
 - A cell entering the field of view from the side has no first detection time
   (-1, still class 2). `status_firstdetection` says from which frame it is
   present. It is also left out of survival from the start of the movie, as it
@@ -116,6 +132,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It now defaults to `None`, which keeps the type on disk, as before.
 
 ### Fixed
+- Local background correction at measurement time: a cell enclosed by others, with no
+  surroundings to measure, gets NaN instead of stopping the measurement. A frame where the
+  correction leaves every cell NaN no longer keeps the values of an earlier measurement,
+  in any column measured in that channel. A custom measurement gives NaN for such a cell
+  rather than measuring its neighbours.
+- A fit background correction at measurement time also applies to the isotropic intensities
+  of integer movies, where it was rounded or wrapped around.
+- The isotropic intensities are measured without the local background corrections, which only
+  rescale the pixels inside the cells: a circle or a ring mixed corrected and raw pixels.
+- `intensity_radial_gradient` gives NaN for a mask whose pixels are all at its edge, such as a
+  single pixel, instead of stopping the measurement of the position.
+- Preprocessing:
+  - a cancelled or failed correction no longer leaves a truncated `Corrected_`
+    stack, nor loses the previous one: every stack is written through a temporary
+    file. A cancelled correction can leave this `.tif.tmp` file in the movie folder:
+    no movie prefix selects it, and it can be deleted;
+  - Submit warns before correcting a stack that a previous correction wrote, as
+    an empty movie prefix or the prefix `Corrected_` selects on a re-run, and shows
+    the name of the new stack. The correction runs only if accepted;
+  - the steps after the first read, position by position, the stack the first step
+    wrote, rather than any stack starting with `Corrected`. A model-free step of a
+    chain estimates its background once per well from all its positions, reading the
+    movie of a position the first step did not process, with a warning;
+  - wells with different numbers of positions: applying to all positions reaches
+    every position of every well, instead of raising an error or leaving positions
+    out silently;
+  - errors now stop the correction with a message, where they looked like success:
+    a threshold leaving no background pixel, which the fit answered with its
+    starting values and the model-free correction with a stack of NaN; a well whose
+    background could not be estimated, reported once the other wells are done;
+    an unknown operation or model; an offset above the fitted background over the whole
+    movie. In a list, the message says that the next steps were not run;
+  - a measurement with a fit background correction skips a frame whose background
+    cannot be fitted, with a warning naming the frame and channel, rather than dividing
+    by the starting values of the fit. The intensities of that channel are NaN in
+    that frame, including over the values of an earlier measurement, and the cells keep
+    their rows and their other measurements;
+  - a measurement with a fit background correction uses its **Downsample**, which it
+    ignored;
+  - **Add correction** on the **Local** tab of the measurements, which did nothing;
+  - a division by a fitted background that is not positive gives NaN there;
+  - the background fit leaves out the unknown (NaN) pixels of a frame, instead of failing;
+  - `correct_background_model` uses its `activation_protocol`, which it logged but
+    ignored;
+  - the plane fit honours `downsample`, which it ignored;
+  - `register_stacks` writes its shifts and log only when exporting, and the shifts
+    only once the stack is written.
+- `get_position_movie_path` picks the same movie on every file system when several
+  match the prefix: the first one by name.
 - Image loading: segmentation, measurements, tracking and the Qt viewers read
   each frame and channel where the file stores it, as napari does. This fixes
   movies stored channel by channel (Bio-Formats `DimensionOrder` `XYZTC`), Z

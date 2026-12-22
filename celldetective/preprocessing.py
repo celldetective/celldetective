@@ -60,6 +60,9 @@ from celldetective.log_manager import positionlogger
 
 logger = get_logger(__name__)
 
+# Prefix of the stacks that the corrections write, and that a chain or a re-run recognizes.
+CORRECTED_PREFIX = "Corrected"
+
 
 def _log_preprocessing_step(pos_path: str, correction_type: str, params: Dict[str, Any]) -> None:
     """
@@ -138,12 +141,138 @@ def _iter_wells(
     for k, well_path in enumerate(tqdm(wells[well_indices], disable=not show_progress)):
         if progress_callback:
             progress_callback(level="well", iter=k, total=total)
-        positions = get_positions_in_well(well_path)[position_indices]
-        if isinstance(positions[0], np.ndarray):
-            positions = positions[0]
-        yield well_indices[k], well_path, positions
+        yield well_indices[k], well_path, _selected_positions(well_path, position_indices)
         if progress_callback:
             progress_callback(level="well", iter=k + 1, total=total)
+
+
+def _selected_positions(well_path: str, position_indices) -> np.ndarray:
+    """
+    Positions of a well at ``position_indices`` (None for all of them).
+
+    Wells can hold different numbers of positions: an index past the end of this well is left
+    out with a warning, so that it does not stop the correction of the other wells.
+    """
+    positions = get_positions_in_well(well_path)
+    if position_indices is None:
+        return positions
+    indices = np.atleast_1d(position_indices).astype(int)
+    missing = indices >= len(positions)
+    if np.any(missing):
+        logger.warning(
+            f"Well {extract_well_name_and_number(well_path)[0]} holds {len(positions)} "
+            f"position(s): positions {sorted(indices[missing].tolist())} "
+            "do not exist there and are skipped..."
+        )
+    return positions[indices[~missing]]
+
+
+class UnfittableBackgroundError(ValueError):
+    """Too few background pixels are left in a frame to fit a background surface."""
+
+
+def _output_path(stack_path: str, prefix: Optional[str]) -> str:
+    """Stack a correction writes from ``stack_path``: ``<prefix>_<file>``, or itself if None."""
+    path, file = os.path.split(stack_path)
+    return os.sep.join([path, file if prefix is None else "_".join([prefix, file])])
+
+
+def _configured_movie_prefix(experiment: str) -> str:
+    """Movie prefix of the experiment configuration."""
+    return config_section_to_dict(get_config(experiment), "MovieSettings")["movie_prefix"]
+
+
+def already_corrected_movies(
+    experiment: str,
+    well_option: Union[str, int, List[Union[str, int]]] = "*",
+    position_option: Union[str, int, List[Union[str, int]]] = "*",
+) -> List[tuple]:
+    """
+    Find the movies a correction would read although a previous correction wrote them.
+
+    This happens when the movie prefix selects the corrected stacks: an empty prefix takes
+    any stack, and a guide asks to set the prefix to ``Corrected_`` once the movies are
+    corrected. A new correction then applies on top of the previous one.
+
+    Parameters
+    ----------
+    experiment : str
+        Path to the experiment.
+    well_option, position_option : str, int, or list of int, optional
+        Selection of wells and positions, as in the corrections. Defaults to all.
+
+    Returns
+    -------
+    list of tuple
+        ``(stack_path, output_name)`` for each such movie: the stack that would be read, and
+        the name of the stack that would be written next to it.
+    """
+    return [
+        (stack_path, os.path.basename(_output_path(stack_path, CORRECTED_PREFIX)))
+        for _, stack_path in _selected_movies(experiment, well_option, position_option)
+        if os.path.basename(stack_path).startswith(f"{CORRECTED_PREFIX}_")
+    ]
+
+
+def first_step_outputs(
+    experiment: str,
+    well_option: Union[str, int, List[Union[str, int]]] = "*",
+    position_option: Union[str, int, List[Union[str, int]]] = "*",
+) -> Dict[str, str]:
+    """
+    Stack that the first correction of a chain will write for each selected position.
+
+    To be read before the first correction runs: its output can then match the movie prefix.
+
+    Parameters
+    ----------
+    experiment : str
+        Path to the experiment.
+    well_option, position_option : str, int, or list of int, optional
+        Selection of wells and positions, as in the corrections. Defaults to all.
+
+    Returns
+    -------
+    dict
+        The path of the stack for each position that holds a movie, to pass as ``source_stacks``
+        to the next corrections of the chain.
+    """
+    return {
+        str(position): _output_path(stack_path, CORRECTED_PREFIX)
+        for position, stack_path in _selected_movies(
+            experiment, well_option, position_option
+        )
+    }
+
+
+def _selected_movies(experiment: str, well_option, position_option):
+    """Yield ``(position, stack_path)`` for each selected position holding a movie."""
+    movie_prefix = _configured_movie_prefix(experiment)
+    for _, _, positions in _iter_wells(
+        experiment, well_option, position_option, show_progress=False
+    ):
+        for position in positions:
+            stack_path = get_position_movie_path(position, prefix=movie_prefix)
+            if stack_path is not None:
+                yield position, stack_path
+
+
+def _position_stack(
+    position: str, movie_prefix: Optional[str], source_stacks: Optional[Dict[str, str]]
+) -> Optional[str]:
+    """Stack to read for a position: its ``source_stacks`` entry in a chain, else by prefix."""
+    if source_stacks is None:
+        return get_position_movie_path(position, prefix=movie_prefix)
+    stack_path = source_stacks.get(str(position))
+    return stack_path if stack_path is not None and os.path.exists(stack_path) else None
+
+
+def _check_operation(operation: str) -> None:
+    """Refuse a background correction operation that does not exist."""
+    if operation not in ("divide", "subtract"):
+        raise ValueError(
+            f"Unknown operation {operation!r}: it must be 'divide' or 'subtract'."
+        )
 
 
 def _iter_movies(
@@ -153,17 +282,19 @@ def _iter_movies(
     progress_callback: Optional[Callable] = None,
     show_progress: bool = True,
     stage: str = "correcting",
+    source_stacks: Optional[Dict[str, str]] = None,
 ):
     """
     Yield ``(pos_path, stack_path, stack_length)`` for each position that holds a movie.
 
     ``stack_length`` is read from the movie, or ``len_movie`` if it cannot be. Positions without
     a movie are skipped with a warning. The position progress is reported, under ``stage``, once
-    each position is done.
+    each position is done. ``source_stacks`` gives the stack of each position in a chain of
+    corrections, instead of ``movie_prefix``.
     """
     total = len(positions)
     for pidx, pos_path in enumerate(tqdm(positions, disable=not show_progress)):
-        stack_path = get_position_movie_path(pos_path, prefix=movie_prefix)
+        stack_path = _position_stack(pos_path, movie_prefix, source_stacks)
         if stack_path is None:
             logger.warning(f"No stack could be found in {pos_path}... Skip...")
         else:
@@ -195,8 +326,9 @@ def _write_frames(
     n_frames : int
         Number of frames in ``frames``.
     stack_path : str
-        Source stack. The frames are written next to it as ``<prefix>_<file>``, or over it
-        through a temporary file if ``prefix`` is None.
+        Source stack. The frames are written next to it as ``<prefix>_<file>``, or over it if
+        ``prefix`` is None. Either way they go through a temporary file, so an interrupted
+        correction leaves any stack already there intact, and no truncated stack.
     prefix : str or None
         Prefix of the exported file.
     export : bool
@@ -211,30 +343,33 @@ def _write_frames(
     """
     import tifffile.tifffile as tiff
 
-    path, file = os.path.split(stack_path)
-    output_path = os.sep.join(
-        [path, file if prefix is None else "_".join([prefix, file])]
-    )
-    write_path = os.sep.join([path, "temp_" + file]) if prefix is None else output_path
+    output_path = _output_path(stack_path, prefix)
+    # Not ending in .tif: left behind by a killed process, no movie prefix can select it.
+    write_path = output_path + ".tmp"
     writer = (
         tiff.TiffWriter(write_path, bigtiff=True, imagej=True)
         if export
         else nullcontext()
     )
     stack = None
-    with writer as tif:
-        for t, frame in enumerate(frames):
-            if return_stacks:
-                if stack is None:
-                    stack = np.empty((n_frames,) + frame.shape, dtype=np.float32)
-                stack[t] = frame
-            if export:
-                tif.write(
-                    np.moveaxis(frame, -1, 0).astype(np.float32, copy=False),
-                    contiguous=True,
-                )
-    if export and prefix is None:
-        os.replace(write_path, output_path)
+    try:
+        with writer as tif:
+            for t, frame in enumerate(frames):
+                if return_stacks:
+                    if stack is None:
+                        stack = np.empty((n_frames,) + frame.shape, dtype=np.float32)
+                    stack[t] = frame
+                if export:
+                    tif.write(
+                        np.moveaxis(frame, -1, 0).astype(np.float32, copy=False),
+                        contiguous=True,
+                    )
+        if export:
+            os.replace(write_path, output_path)
+    except BaseException:
+        if export and os.path.exists(write_path):
+            os.remove(write_path)
+        raise
     return stack
 
 
@@ -360,6 +495,47 @@ def estimate_background_per_condition(
     return backgrounds
 
 
+def _well_background_stacks(
+    experiment: str, well_path: str, source_stacks: Dict[str, str]
+) -> Dict[str, str]:
+    """
+    Stack of every position of a well, to estimate its background in a chain of corrections.
+
+    The background always comes from the whole well. A position the previous step did not
+    process has no stack of that step, so its movie is read instead, with a warning: if that
+    step changed the channel, the two are not on the same scale.
+
+    Parameters
+    ----------
+    experiment : str
+        Path to the experiment.
+    well_path : str
+        Path to the well.
+    source_stacks : dict
+        The stack the previous step wrote for each position it processed.
+
+    Returns
+    -------
+    dict
+        The path of the stack for each position of the well that has one.
+    """
+    movie_prefix = _configured_movie_prefix(experiment)
+    stacks = {}
+    for position in get_positions_in_well(well_path):
+        stack_path = _position_stack(position, None, source_stacks)
+        if stack_path is None:
+            stack_path = get_position_movie_path(position, prefix=movie_prefix)
+            if stack_path is not None:
+                logger.warning(
+                    f"Position {extract_position_name(position)} was not processed by the "
+                    f"previous step: its background is estimated from {os.path.basename(stack_path)}. "
+                    "Select the whole well if that step changed this channel."
+                )
+        if stack_path is not None:
+            stacks[str(position)] = stack_path
+    return stacks
+
+
 def _estimate_well_background(
     positions,
     len_movie: float,
@@ -374,6 +550,7 @@ def _estimate_well_background(
     fix_nan: bool = False,
     progress_callback: Optional[Callable] = None,
     show_progress: bool = False,
+    source_stacks: Optional[Dict[str, str]] = None,
 ) -> Optional[np.ndarray]:
     """
     Background of a well, estimated from its positions (see `estimate_background_per_condition`).
@@ -387,7 +564,8 @@ def _estimate_well_background(
     ------
     ValueError
         If no position holds a frame to estimate the background from: the median of nothing
-        is a scalar NaN, which would correct every pixel to NaN.
+        is a scalar NaN, which would correct every pixel to NaN. Likewise if the threshold
+        masks every pixel.
     """
     logger.info(
         f"Reconstruct a background from positions: {[extract_position_name(p) for p in positions]}..."
@@ -402,6 +580,7 @@ def _estimate_well_background(
         progress_callback=progress_callback,
         show_progress=show_progress,
         stage="estimating",
+        source_stacks=source_stacks,
     ):
         # Called with no progress to report, only to know whether to stop.
         if progress_callback is not None and progress_callback() is False:
@@ -445,6 +624,19 @@ def _estimate_well_background(
         raise ValueError("no position to estimate the background from")
 
     background = np.nanmedian(background_per_position, axis=0).astype(float)
+    # The border is never masked (the filters are unreliable there), so it says nothing.
+    interior = unpad(background, edge)
+    if not np.any(np.isfinite(interior)):
+        raise ValueError(
+            "every pixel is masked as non-background: the threshold is too low, "
+            "or the frames are blank"
+        )
+    unknown = np.mean(np.isnan(interior))
+    if unknown > 0.5:
+        logger.warning(
+            f"The background is unknown over {unknown:.0%} of the frame: check the threshold, "
+            "or estimate it from more frames or positions..."
+        )
     if progress_callback:
         progress_callback(image_preview=background)
     if offset is not None:
@@ -526,10 +718,11 @@ def correct_background_model_free(
     movie_prefix: Optional[str] = None,
     fix_nan: bool = False,
     activation_protocol: List[List[Any]] = [["gauss", 2], ["std", 4]],
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
     subset_indices: Optional[List[int]] = None,
     preview_frames: Optional[int] = None,
+    source_stacks: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Optional[List[np.ndarray]]:
     """
@@ -589,6 +782,11 @@ def correct_background_model_free(
             A callback function to be called at each step of the process (default is None).
     subset_indices : list of int, optional
             Absolute frame indices (IFDs) to correct for a preview, never exported.
+    source_stacks : dict, optional
+            In a chain of corrections, the stack to read for each position (see
+            `first_step_outputs`). A position it does not hold is not corrected, but its movie
+            still counts in the background of the well. Defaults to the movie selected by the
+            prefix.
     preview_frames : int, optional
             For a preview, the number of frames to correct, spread over each movie (see
             `preview_frame_indices`). Ignored if ``subset_indices`` is given.
@@ -600,10 +798,12 @@ def correct_background_model_free(
     list of numpy.ndarray, optional
             A list of corrected image stacks if `return_stacks` is True.
 
-    Notes
-    -----
-    The function uses several helper functions, including `interpret_wells_and_positions`,
-    `estimate_background_per_condition`, and `apply_background_to_stack`.
+    Raises
+    ------
+    ValueError
+            If the operation does not exist.
+    RuntimeError
+            Once the other wells are done, if the background of a well could not be estimated.
 
     Examples
     --------
@@ -614,10 +814,12 @@ def correct_background_model_free(
 
     """
 
+    _check_operation(operation)
     len_movie, movie_prefix, channel_index, nbr_channels = _correction_inputs(
         experiment, target_channel, movie_prefix
     )
     stacks = []
+    skipped_wells = []
 
     for _, well_path, positions in _iter_wells(
         experiment,
@@ -628,11 +830,16 @@ def correct_background_model_free(
     ):
         well_name, _ = extract_well_name_and_number(well_path)
 
+        # Nothing to correct, as in the empty folders of an uneven plate: not a failure.
+        if not any(_position_stack(p, movie_prefix, source_stacks) for p in positions):
+            logger.info(f"No movie to correct in well {well_name}... Skipping...")
+            continue
+
         if progress_callback:
             progress_callback(status="Reconstructing background...")
 
         try:
-            # From all the positions of the well, not only those to correct.
+            # Once per well, from all its positions, not only those to correct.
             background = _estimate_well_background(
                 get_positions_in_well(well_path),
                 len_movie,
@@ -647,15 +854,21 @@ def correct_background_model_free(
                 fix_nan=fix_nan,
                 progress_callback=progress_callback,
                 show_progress=show_progress_per_pos,
+                source_stacks=(
+                    None
+                    if source_stacks is None
+                    else _well_background_stacks(experiment, well_path, source_stacks)
+                ),
             )
         except Exception as e:
             logger.error(
                 f'Background could not be estimated due to error "{e}"... Skipping well {well_name}...'
             )
+            skipped_wells.append(f"{well_name}: {e}")
             continue
         if background is None:
             logger.info("Background correction cancelled.")
-            break
+            return stacks if return_stacks else None
 
         if progress_callback:
             progress_callback(
@@ -668,6 +881,7 @@ def correct_background_model_free(
             len_movie,
             progress_callback=progress_callback,
             show_progress=show_progress_per_pos,
+            source_stacks=source_stacks,
         ):
             logger.info(
                 f"Applying the correction to position {extract_position_name(pos_path)}..."
@@ -725,6 +939,12 @@ def correct_background_model_free(
             else:
                 del corrected_stack
             collect()
+
+    if skipped_wells:
+        raise RuntimeError(
+            "The background could not be estimated, these wells were not corrected: "
+            + "; ".join(skipped_wells)
+        )
 
     if return_stacks:
         return stacks
@@ -832,7 +1052,7 @@ def apply_background_to_stack(
     operation: Literal["divide", "subtract"] = "divide",
     clip: bool = False,
     export: bool = False,
-    prefix: Optional[str] = "Corrected",
+    prefix: Optional[str] = CORRECTED_PREFIX,
     fix_nan: bool = False,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
@@ -913,9 +1133,7 @@ def apply_background_to_stack(
             logger.error("stack length not provided")
             return None
 
-    if operation not in ("divide", "subtract"):
-        logger.error("Operation not supported... Abort.")
-        return None
+    _check_operation(operation)
 
     background = np.asarray(background, dtype=float)
     if fix_nan:
@@ -1122,10 +1340,62 @@ def plane(
     return a * x + b * y + c
 
 
+def _fit_surface(
+    image: np.ndarray,
+    surface: Callable,
+    initial_values: Dict[str, float],
+    cell_masks: Optional[np.ndarray],
+    edge_exclusion: Optional[int],
+    downsample: int,
+) -> np.ndarray:
+    """
+    Fit ``surface`` to the image by least squares, over the pixels that are not masked.
+
+    The unknown (NaN) pixels, as a previous correction can leave, are left out of the fit too.
+
+    Raises
+    ------
+    ValueError
+        If too few pixels are left to fit the surface. Weighted to nothing, the fit would
+        otherwise return its starting values as if it had worked.
+    """
+    from lmfit import Parameters, Model
+
+    yy, xx = np.ogrid[: image.shape[0], : image.shape[1]]
+    masks = np.zeros(1) if cell_masks is None else cell_masks
+
+    # Downsample for faster fitting
+    step = max(int(downsample), 1)
+    image_fit, xx_fit, yy_fit, masks_fit = (
+        (a if edge_exclusion is None else unpad(a, edge_exclusion))[::step, ::step]
+        for a in (np.broadcast_to(a, image.shape) for a in (image, xx, yy, masks))
+    )
+    known = np.isfinite(image_fit)
+    weights_fit = np.where((masks_fit > 0) | ~known, 0.0, 1.0)
+    # Even without weight, a NaN stops the fit.
+    image_fit = np.where(known, image_fit, 0.0)
+
+    if np.count_nonzero(weights_fit) < len(initial_values):
+        raise UnfittableBackgroundError(
+            "Too few background pixels are left to fit the background: "
+            "the threshold is too low, or the field too dense."
+        )
+
+    params = Parameters()
+    for name, value in initial_values.items():
+        params.add(name, value=value)
+    model = Model(surface, independent_vars=["x", "y"])
+    result = model.fit(
+        image_fit, x=xx_fit, y=yy_fit, weights=weights_fit, params=params, max_nfev=3000
+    )
+    return surface(xx, yy, **result.params)
+
+
 def fit_plane(
     image: np.ndarray,
     cell_masks: Optional[np.ndarray] = None,
     edge_exclusion: Optional[int] = None,
+    downsample: int = 1,
 ) -> np.ndarray:
     """
     Fit a plane to the given image data.
@@ -1144,6 +1414,9 @@ def fit_plane(
             will be excluded from the fitting process (default is None).
     edge_exclusion : int, optional
             The size of the edge to exclude from the fitting process (default is None).
+    downsample : int, optional
+            The downsampling factor to reduce the number of points used for fitting.
+            Default is 1, all the points.
 
     Returns
     -------
@@ -1162,37 +1435,9 @@ def fit_plane(
     plane : The plane function used for fitting.
     """
 
-    data = np.empty(image.shape)
-    x = np.arange(0, image.shape[1])
-    y = np.arange(0, image.shape[0])
-    xx, yy = np.meshgrid(x, y)
-
-    from lmfit import Parameters, Model
-
-    params = Parameters()
-    params.add("a", value=1)
-    params.add("b", value=1)
-    params.add("c", value=1)
-
-    model = Model(plane, independent_vars=["x", "y"])
-
-    weights = np.ones_like(xx, dtype=float)
-    if cell_masks is not None:
-        weights[np.where(cell_masks > 0)] = 0.0
-
-    if edge_exclusion is not None:
-        xx = unpad(xx, edge_exclusion)
-        yy = unpad(yy, edge_exclusion)
-        weights = unpad(weights, edge_exclusion)
-        image = unpad(image, edge_exclusion)
-
-    result = model.fit(image, x=xx, y=yy, weights=weights, params=params, max_nfev=3000)
-    del model
-    collect()
-
-    xx, yy = np.meshgrid(x, y)
-
-    return plane(xx, yy, **result.params)
+    return _fit_surface(
+        image, plane, dict(a=1, b=1, c=1), cell_masks, edge_exclusion, downsample
+    )
 
 
 def fit_paraboloid(
@@ -1241,55 +1486,14 @@ def fit_paraboloid(
     paraboloid : The paraboloid function used for fitting.
     """
 
-    data = np.empty(image.shape)
-    x = np.arange(0, image.shape[1])
-    y = np.arange(0, image.shape[0])
-    xx, yy = np.meshgrid(x, y)
-
-    from lmfit import Parameters, Model
-
-    params = Parameters()
-    params.add("a", value=1.0e-05)
-    params.add("b", value=1.0e-05)
-    params.add("c", value=1.0e-06)
-    params.add("d", value=0.01)
-    params.add("e", value=0.01)
-    params.add("g", value=100)
-
-    model = Model(paraboloid, independent_vars=["x", "y"])
-
-    weights = np.ones_like(xx, dtype=float)
-    if cell_masks is not None:
-        weights[np.where(cell_masks > 0)] = 0.0
-
-    if edge_exclusion is not None:
-        xx = unpad(xx, edge_exclusion)
-        yy = unpad(yy, edge_exclusion)
-        weights = unpad(weights, edge_exclusion)
-        image = unpad(image, edge_exclusion)
-
-    # Downsample for faster fitting
-    if downsample > 1:
-        image_fit = image[::downsample, ::downsample]
-        xx_fit = xx[::downsample, ::downsample]
-        yy_fit = yy[::downsample, ::downsample]
-        weights_fit = weights[::downsample, ::downsample]
-    else:
-        image_fit = image
-        xx_fit = xx
-        yy_fit = yy
-        weights_fit = weights
-
-    result = model.fit(
-        image_fit, x=xx_fit, y=yy_fit, weights=weights_fit, params=params, max_nfev=3000
+    return _fit_surface(
+        image,
+        paraboloid,
+        dict(a=1.0e-05, b=1.0e-05, c=1.0e-06, d=0.01, e=0.01, g=100),
+        cell_masks,
+        edge_exclusion,
+        downsample,
     )
-
-    del model
-    collect()
-
-    xx, yy = np.meshgrid(x, y)
-
-    return paraboloid(xx, yy, **result.params)
 
 
 def correct_background_model(
@@ -1307,10 +1511,12 @@ def correct_background_model(
     return_stacks: bool = False,
     movie_prefix: Optional[str] = None,
     activation_protocol: List[List[Any]] = [["gauss", 2], ["std", 4]],
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
     downsample: int = 10,
     subset_indices: Optional[List[int]] = None,
+    source_stacks: Optional[Dict[str, str]] = None,
+    offset: Optional[float] = None,
     **kwargs: Any,
 ) -> Optional[List[np.ndarray]]:
     """
@@ -1358,6 +1564,14 @@ def correct_background_model(
             The downsampling factor to reduce the number of points used for fitting (default is 10).
     subset_indices : list of int, optional
             Absolute frame indices (IFDs) to correct for a preview, never exported.
+    source_stacks : dict, optional
+            In a chain of corrections, the stack to read for each position (see
+            `first_step_outputs`). A position it does not hold is skipped. Defaults to the movie
+            selected by the prefix.
+    offset : float, optional
+            Camera black level, taken off both the image and the fitted background, as in the
+            model-free correction: a division gives (image - offset) / (background - offset). A
+            subtraction is unchanged. Defaults to None, no offset.
     **kwargs : Any
             Ignored.
 
@@ -1378,6 +1592,7 @@ def correct_background_model(
     fit_and_apply_model_background_to_stack : Function to fit and apply background correction to an image stack.
     """
 
+    _check_operation(operation)
     len_movie, movie_prefix, channel_index, nbr_channels = _correction_inputs(
         experiment, target_channel, movie_prefix
     )
@@ -1396,6 +1611,7 @@ def correct_background_model(
             len_movie,
             progress_callback=progress_callback,
             show_progress=show_progress_per_pos,
+            source_stacks=source_stacks,
         ):
             logger.info(
                 f"Applying the correction to position {extract_position_name(pos_path)}..."
@@ -1410,11 +1626,13 @@ def correct_background_model(
                 operation=operation,
                 clip=clip,
                 export=export,
+                activation_protocol=activation_protocol,
                 prefix=export_prefix,
                 return_stacks=return_stacks,
                 progress_callback=progress_callback,
                 downsample=downsample,
                 subset_indices=subset_indices,
+                offset=offset,
             )
             logger.info("Correction successful.")
             # Only what was written to the position: a preview leaves its data unchanged.
@@ -1427,6 +1645,7 @@ def correct_background_model(
                         "model": model,
                         "operation": operation,
                         "clip": clip,
+                        "offset": offset,
                         "threshold_on_std": threshold_on_std,
                         "activation_protocol": activation_protocol,
                         "downsample": downsample,
@@ -1455,11 +1674,12 @@ def fit_and_apply_model_background_to_stack(
     clip: bool = False,
     export: bool = False,
     activation_protocol: List[List[Any]] = [["gauss", 2], ["std", 4]],
-    prefix: str = "Corrected",
+    prefix: str = CORRECTED_PREFIX,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
     downsample: int = 10,
     subset_indices: Optional[List[int]] = None,
+    offset: Optional[float] = None,
 ) -> Optional[np.ndarray]:
     """
     Fit and apply a background correction model to an image stack.
@@ -1489,6 +1709,10 @@ def fit_and_apply_model_background_to_stack(
             Whether to clip the corrected image to ensure non-negative values (default is False).
     export : bool, optional
             Whether to export the corrected image stack (default is False).
+    offset : float, optional
+            Camera black level, taken off both the image and the fitted background, as in the
+            model-free correction: a division gives (image - offset) / (background - offset). A
+            subtraction is unchanged. Defaults to None, no offset.
     activation_protocol : list of list, optional
             The activation protocol consisting of filters and their respective parameters (default is [['gauss',2],['std',4]]).
     prefix : str, optional
@@ -1506,6 +1730,12 @@ def fit_and_apply_model_background_to_stack(
     -------
     numpy.ndarray, optional
             The corrected image stack if `return_stacks` is True, otherwise None.
+
+    Raises
+    ------
+    ValueError
+            If the corrected channel is NaN in every frame, as with an offset above the
+            background, or if a frame cannot be corrected. No stack is written.
 
     Notes
     -----
@@ -1535,6 +1765,7 @@ def fit_and_apply_model_background_to_stack(
         frame_indices = subset_indices
 
     def corrected_frames():
+        any_value = False
         for i in tqdm(frame_indices):
             frames = load_frames(
                 list(np.arange(i, (i + nbr_channels))),
@@ -1549,7 +1780,9 @@ def fit_and_apply_model_background_to_stack(
                 clip=clip,
                 activation_protocol=activation_protocol,
                 downsample=downsample,
+                offset=offset,
             )
+            any_value |= bool(np.any(np.isfinite(frames[:, :, target_channel_index])))
             yield frames
 
             if progress_callback:
@@ -1559,6 +1792,12 @@ def fit_and_apply_model_background_to_stack(
                     total=stack_length,
                     stage="correcting",
                 )
+        # A dark frame can be all NaN, but not the whole movie. Before the stack is replaced.
+        if not any_value:
+            raise ValueError(
+                "The corrected channel is NaN in every frame: the fitted background is never "
+                "positive. Check that the offset is below the background."
+            )
 
     return _write_frames(
         corrected_frames(),
@@ -1579,6 +1818,7 @@ def field_correction(
     return_bg: bool = False,
     activation_protocol: List[List[Any]] = [["gauss", 2], ["std", 4]],
     downsample: int = 10,
+    offset: Optional[float] = None,
 ) -> Union[np.ndarray, tuple[np.ndarray, np.ndarray]]:
     """
     Apply field correction to an image.
@@ -1605,6 +1845,10 @@ def field_correction(
             The activation protocol consisting of filters and their respective parameters (default is [['gauss',2],['std',4]]).
     downsample : int, optional
             The downsampling factor to reduce the number of points used for fitting (default is 10).
+    offset : float, optional
+            Camera black level, taken off both the image and the fitted background, as in the
+            model-free correction: a division gives (image - offset) / (background - offset). A
+            subtraction is unchanged. Defaults to None, no offset.
 
     Returns
     -------
@@ -1618,7 +1862,9 @@ def field_correction(
     - Next, it fits a background model to the image using the specified model.
     - Depending on the operation specified, it either divides or subtracts the background from the image.
     - If `clip` is True and operation is 'subtract', negative values in the corrected image are clipped to 0.
-    - If `return_bg` is True, the function returns a tuple containing the corrected image and the background.
+    - A division is NaN where the fitted background is not positive: the ratio means nothing there.
+    - A ValueError is raised if the operation does not exist or too few background pixels are left to fit.
+    - If `return_bg` is True, the function returns a tuple containing the corrected image and the background as applied, offset taken off.
 
     See Also
     --------
@@ -1626,36 +1872,48 @@ def field_correction(
     threshold_image : Function to apply thresholding to an image.
     """
 
-    target_copy = img.copy().astype(float)
-    if np.percentile(target_copy.flatten(), 99.9) == 0.0:
-        return target_copy
+    _check_operation(operation)
+    # A float copy: below the black level, an unsigned image would wrap around.
+    img = np.array(img, dtype=float)
+    if np.percentile(img, 99.9) == 0.0:
+        # A blank frame: nothing was fitted.
+        if return_bg:
+            return img, np.full(img.shape, np.nan)
+        return img
 
     edge = estimate_unreliable_edge(activation_protocol)
-    mask = _non_background_mask(target_copy, threshold, activation_protocol, edge).astype(
-        int
-    )
+    mask = _non_background_mask(img.copy(), threshold, activation_protocol, edge)
+    masked_fraction = np.mean(unpad(mask, edge))
+    if masked_fraction > 0.75:
+        # On simulated cells the fit held up to 66% of the pixels masked, and failed at 89%.
+        logger.warning(
+            f"{masked_fraction:.0%} of the frame is masked as non-background: the fitted "
+            "background may be unreliable. Check the threshold, or consider a model-free correction."
+        )
     background = fit_background_model(
         img, cell_masks=mask, model=model, edge_exclusion=edge, downsample=downsample
     )
+    if offset:
+        background = background - offset
+        img = img - offset
 
     if operation == "divide":
-        correction = np.divide(img, background, where=background == background)
-        correction[background != background] = np.nan
-        correction[img != img] = np.nan
-        fill_val = 1.0
-
-    elif operation == "subtract":
-        correction = np.subtract(img, background, where=background == background)
-        correction[background != background] = np.nan
-        correction[img != img] = np.nan
-        fill_val = 0.0
+        positive = background > 0
+        if not np.all(positive):
+            logger.warning(
+                f"The fitted background is not positive over {np.mean(~positive):.1%} of "
+                "the frame: the division is NaN there..."
+            )
+        correction = np.full(img.shape, np.nan)
+        np.divide(img, background, out=correction, where=positive)
+    else:
+        correction = np.subtract(img, background)
         if clip:
             correction[correction <= 0.0] = 0.0
 
     if return_bg:
-        return correction.copy(), background
-    else:
-        return correction.copy()
+        return correction, background
+    return correction
 
 
 def fit_background_model(
@@ -1686,8 +1944,13 @@ def fit_background_model(
 
     Returns
     -------
-    numpy.ndarray or None
-            The fitted background model as a numpy array if successful, otherwise None.
+    numpy.ndarray
+            The fitted background model.
+
+    Raises
+    ------
+    ValueError
+            If the model does not exist, or too few pixels are left to fit it.
 
     Notes
     -----
@@ -1701,23 +1964,15 @@ def fit_background_model(
     fit_plane : Function to fit a plane model to an image.
     """
 
-    bg: Optional[np.ndarray] = None
-    if model == "paraboloid":
-        bg = fit_paraboloid(
-            img.astype(float),
-            cell_masks=cell_masks,
-            edge_exclusion=edge_exclusion,
-            downsample=downsample,
-        ).astype(float)
-    elif model == "plane":
-        bg = fit_plane(
-            img.astype(float), cell_masks=cell_masks, edge_exclusion=edge_exclusion
-        ).astype(float)
-
-    if bg is not None:
-        bg = np.array(bg)
-
-    return bg
+    fits = {"paraboloid": fit_paraboloid, "plane": fit_plane}
+    if model not in fits:
+        raise ValueError(f"Unknown model {model!r}: it must be one of {sorted(fits)}.")
+    return fits[model](
+        img.astype(float),
+        cell_masks=cell_masks,
+        edge_exclusion=edge_exclusion,
+        downsample=downsample,
+    )
 
 
 def correct_channel_offset(
@@ -1732,8 +1987,9 @@ def correct_channel_offset(
     export: bool = False,
     return_stacks: bool = False,
     movie_prefix: Optional[str] = None,
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
+    source_stacks: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Optional[List[np.ndarray]]:
     """
@@ -1770,6 +2026,10 @@ def correct_channel_offset(
             The prefix for exported corrected stacks (default is 'Corrected').
     progress_callback : callable, optional
             A callback function to be called at each step of the process (default is None).
+    source_stacks : dict, optional
+            In a chain of corrections, the stack to read for each position (see
+            `first_step_outputs`). A position it does not hold is skipped. Defaults to the movie
+            selected by the prefix.
     **kwargs : Any
             Additional keyword arguments.
 
@@ -1797,6 +2057,7 @@ def correct_channel_offset(
             len_movie,
             progress_callback=progress_callback,
             show_progress=show_progress_per_pos,
+            source_stacks=source_stacks,
         ):
             logger.info(
                 f"Applying the correction to position {extract_position_name(pos_path)}..."
@@ -1846,7 +2107,7 @@ def correct_channel_offset_single_stack(
     correction_vertical: int = 0,
     correction_horizontal: int = 0,
     export: bool = False,
-    prefix: str = "Corrected",
+    prefix: str = CORRECTED_PREFIX,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
 ) -> Optional[np.ndarray]:
@@ -1943,22 +2204,24 @@ def register_stacks(
     upsample_factor: int = 10,
     reference: Literal["previous", "first"] = "previous",
     downscale: int = 1,
+    highpass_sigma: float = 20.0,
     show_progress_per_well: bool = True,
     show_progress_per_pos: bool = True,
     export: bool = False,
     return_stacks: bool = False,
     movie_prefix: Optional[str] = None,
-    export_prefix: str = "Corrected",
+    export_prefix: str = CORRECTED_PREFIX,
     progress_callback: Optional[Callable] = None,
+    source_stacks: Optional[Dict[str, str]] = None,
 ) -> Optional[List[np.ndarray]]:
     """
     Register the stacks of an experiment against their own drift.
 
     For each selected position, the drift is estimated on ``target_channel`` by Fourier phase
     cross-correlation of Tukey-windowed frames (see :mod:`celldetective.utils.registration`),
-    then the same shift is applied to every channel of the frame. The shifts are written next to
-    the stack as ``<export_prefix>_<movie>_registration_shifts.csv`` (``<movie>_registration_shifts.csv``
-    if the source stack is overwritten).
+    then the same shift is applied to every channel of the frame. When exporting, the shifts are
+    written next to the stack as ``<export_prefix>_<movie>_registration_shifts.csv``
+    (``<movie>_registration_shifts.csv`` if the source stack is overwritten).
 
     Parameters
     ----------
@@ -1983,6 +2246,10 @@ def register_stacks(
     downscale : int, optional
             Estimate the drift on the registration channel reduced by this factor, then apply
             the rescaled shifts at full resolution. 1 (default) disables downscaling.
+    highpass_sigma : float, optional
+            Flatten the registration channel before the correlation, by subtracting a Gaussian
+            blur of this standard deviation in pixels, so that uneven illumination does not pull
+            the drift toward zero (default 20). 0 disables it.
     show_progress_per_well : bool, optional
             Whether to show progress for each well (default is True).
     show_progress_per_pos : bool, optional
@@ -1998,6 +2265,10 @@ def register_stacks(
             overwritten.
     progress_callback : callable, optional
             A callback function to be called at each step of the process (default is None).
+    source_stacks : dict, optional
+            In a chain of corrections, the stack to read for each position (see
+            `first_step_outputs`). A position it does not hold is skipped. Defaults to the movie
+            selected by the prefix.
 
     Returns
     -------
@@ -2023,6 +2294,7 @@ def register_stacks(
             len_movie,
             progress_callback=progress_callback,
             show_progress=show_progress_per_pos,
+            source_stacks=source_stacks,
         ):
             logger.info(
                 f"Registering position {extract_position_name(pos_path)} on channel {target_channel}..."
@@ -2037,6 +2309,7 @@ def register_stacks(
                 upsample_factor=upsample_factor,
                 reference=reference,
                 downscale=downscale,
+                highpass_sigma=highpass_sigma,
                 export=export,
                 prefix=export_prefix,
                 return_stacks=return_stacks,
@@ -2044,20 +2317,23 @@ def register_stacks(
             )
 
             logger.info("Registration successful.")
-            _log_preprocessing_step(
-                pos_path,
-                "registration",
-                {
-                    "target_channel": target_channel,
-                    "radius": radius,
-                    "tukey_alpha": tukey_alpha,
-                    "upsample_factor": upsample_factor,
-                    "reference": reference,
-                    "downscale": downscale,
-                    "movie_prefix": movie_prefix,
-                    "export_prefix": export_prefix,
-                },
-            )
+            # Only what was written to the position.
+            if export:
+                _log_preprocessing_step(
+                    pos_path,
+                    "registration",
+                    {
+                        "target_channel": target_channel,
+                        "radius": radius,
+                        "tukey_alpha": tukey_alpha,
+                        "upsample_factor": upsample_factor,
+                        "reference": reference,
+                        "downscale": downscale,
+                        "highpass_sigma": highpass_sigma,
+                        "movie_prefix": movie_prefix,
+                        "export_prefix": export_prefix,
+                    },
+                )
             if return_stacks:
                 stacks.append(registered_stack)
             else:
@@ -2099,8 +2375,9 @@ def register_single_stack(
     upsample_factor: int = 10,
     reference: Literal["previous", "first"] = "previous",
     downscale: int = 1,
+    highpass_sigma: float = 20.0,
     export: bool = False,
-    prefix: Optional[str] = "Corrected",
+    prefix: Optional[str] = CORRECTED_PREFIX,
     return_stacks: bool = True,
     progress_callback: Optional[Callable] = None,
 ) -> Optional[np.ndarray]:
@@ -2133,6 +2410,9 @@ def register_single_stack(
             Block-averaging factor applied to the registration channel before the correlation.
             The shifts are multiplied back by it and applied to the full-resolution stack.
             1 (default) disables downscaling.
+    highpass_sigma : float, optional
+            Standard deviation in full-scale pixels of the Gaussian blur subtracted from the
+            registration channel before the correlation (default 20). 0 disables it.
     export : bool, optional
             Whether to export the registered stack (default is False).
     prefix : str, optional
@@ -2164,6 +2444,10 @@ def register_single_stack(
     if upsample_factor < 1:
         raise ValueError(
             f"The upsampling factor must be at least 1, got {upsample_factor}."
+        )
+    if highpass_sigma < 0:
+        raise ValueError(
+            f"The flattening radius cannot be negative, got {highpass_sigma}."
         )
 
     stack_length_auto = auto_load_number_of_frames(stack_path, nbr_channels)
@@ -2203,23 +2487,10 @@ def register_single_stack(
         # keep the requested precision in full-scale pixels
         upsample_factor=upsample_factor * downscale,
         progress_callback=drift_progress,
+        highpass_sigma=highpass_sigma / downscale,
     ) * downscale
     logger.info(
         f"Estimated drift: max |dy|={np.abs(shifts[:, 0]).max():.2f} px, max |dx|={np.abs(shifts[:, 1]).max():.2f} px"
-    )
-
-    path, file = os.path.split(stack_path)
-    # Named after the output movie, so registrations with different prefixes keep their shifts.
-    output_file = file if prefix is None else "_".join([prefix, file])
-    output_path = os.sep.join([path, output_file])
-    shifts_path = os.path.splitext(output_path)[0] + "_registration_shifts.csv"
-    np.savetxt(
-        shifts_path,
-        np.column_stack([np.arange(stack_length), shifts]),
-        delimiter=",",
-        header="FRAME,SHIFT_Y,SHIFT_X",
-        comments="",
-        fmt=["%d", "%.4f", "%.4f"],
     )
 
     def registered_frames():
@@ -2238,6 +2509,23 @@ def register_single_stack(
                 frames[:, :, c] = _shift_frame(frames[:, :, c], shifts[t])
             yield frames
 
-    return _write_frames(
+    registered = _write_frames(
         registered_frames(), stack_length, stack_path, prefix, export, return_stacks
     )
+
+    if export:
+        # Named after the output movie, so registrations with different prefixes keep their shifts.
+        shifts_path = (
+            os.path.splitext(_output_path(stack_path, prefix))[0]
+            + "_registration_shifts.csv"
+        )
+        np.savetxt(
+            shifts_path,
+            np.column_stack([np.arange(stack_length), shifts]),
+            delimiter=",",
+            header="FRAME,SHIFT_Y,SHIFT_X",
+            comments="",
+            fmt=["%d", "%.4f", "%.4f"],
+        )
+
+    return registered

@@ -6,9 +6,11 @@ import tifffile
 from scipy.ndimage import gaussian_filter
 
 from celldetective.preprocessing import register_single_stack, register_stacks
+from tests.preprocessing_helpers import illumination_field, write_config
 from celldetective.utils.registration import (
     downscale_frame,
     estimate_drift,
+    flatten_illumination,
     estimate_shift,
     tukey_window,
 )
@@ -120,13 +122,7 @@ def _write_experiment(tmp_path, nbr_channels=2, blank_frames=()):
         movie_dir / "sample.tif", stack, imagej=True, metadata={"axes": "TCYX"}
     )
 
-    channels = "\n".join(f"Channel{c + 1} = {c}" for c in range(nbr_channels))
-    (exp_dir / "config.ini").write_text(
-        f"[MovieSettings]\nmovie_prefix = sample\nlen_movie = {len(DRIFTS)}\n"
-        f"shape_x = {FIELD}\nshape_y = {FIELD}\npxtoum = 1.0\nframetomin = 1.0\n"
-        "[Labels]\nconcentrations = 0\ncell_types = dummy\nantibodies = none\n"
-        f"pharmaceutical_agents = none\n[Channels]\n{channels}\n"
-    )
+    write_config(exp_dir, frames=len(DRIFTS), nbr_channels=nbr_channels, size=FIELD)
     return str(exp_dir) + os.sep, movie_dir
 
 
@@ -138,6 +134,7 @@ def test_register_single_stack_aligns_all_channels(tmp_path):
         nbr_channels=2,
         radius=50,
         return_stacks=True,
+        export=True,
     )
     assert registered.shape == (len(DRIFTS), FIELD, FIELD, 2)
 
@@ -165,6 +162,7 @@ def test_register_single_stack_bridges_blank_frame_read_from_disk(tmp_path):
         nbr_channels=2,
         radius=50,
         return_stacks=True,
+        export=True,
     )
 
     shifts = np.loadtxt(
@@ -187,6 +185,67 @@ def test_register_single_stack_rejects_factor_below_one(tmp_path, parameter):
         )
 
 
+def test_register_single_stack_rejects_a_negative_flattening(tmp_path):
+    _, movie_dir = _write_experiment(tmp_path)
+    with pytest.raises(ValueError, match="negative"):
+        register_single_stack(
+            str(movie_dir / "sample.tif"),
+            registration_channel_index=0,
+            nbr_channels=2,
+            highpass_sigma=-1,
+        )
+
+
+def _faint_drift_under_uneven_illumination():
+    """Faint texture drifting by 20 px under an illumination fixed to the camera."""
+    size = 256
+    margin = 30
+    texture = _texture(seed=3, size=size + 2 * margin) * 0.1
+    illumination = illumination_field(size)
+    rng = np.random.default_rng(1)
+    drifts = range(0, 21, 2)
+    frames = [
+        texture[margin + d : margin + d + size, margin : margin + size]
+        + illumination
+        + rng.normal(0, 3, (size, size))
+        for d in drifts
+    ]
+    return frames, tukey_window((size, size), alpha=0.25)
+
+
+def test_flattening_recovers_a_drift_that_illumination_hides():
+    frames, window = _faint_drift_under_uneven_illumination()
+
+    plain = estimate_drift(frames, window)
+    flattened = estimate_drift(frames, window, highpass_sigma=20)
+
+    assert abs(plain[-1, 0] - 20) > 5
+    assert flattened[-1, 0] == pytest.approx(20, abs=1)
+
+
+def test_flatten_illumination_removes_a_gradient_and_keeps_nans():
+    yy, xx = np.mgrid[:128, :128]
+    frame = 2.0 * xx + 3.0 * yy
+    frame[40:45, 40:45] = np.nan
+
+    flattened = flatten_illumination(frame, 10)
+
+    assert np.array_equal(np.isnan(flattened), np.isnan(frame))
+    # A plane is its own blur, away from the border and from the unknown pixels.
+    assert np.nanmax(np.abs(flattened[70:100, 70:100])) < 0.1
+
+
+def test_flattening_still_bridges_a_blank_frame():
+    frames = _drifting_crops(DRIFTS)
+    frames[2] = np.zeros_like(frames[2])
+    window = tukey_window((FIELD, FIELD), alpha=0.25)
+
+    shifts = estimate_drift(frames, window, highpass_sigma=20)
+
+    np.testing.assert_allclose(shifts[2], shifts[1])
+    np.testing.assert_allclose(shifts[-1], DRIFTS[-1], atol=0.3)
+
+
 def test_downscale_frame_block_average():
     frame = np.arange(7 * 9, dtype=float).reshape(7, 9)
     reduced = downscale_frame(frame, 2)
@@ -207,6 +266,7 @@ def test_downscaled_registration_applies_full_scale_shifts(tmp_path, downscale):
         radius=50,
         downscale=downscale,
         return_stacks=True,
+        export=True,
     )
     assert registered.shape == (len(DRIFTS), FIELD, FIELD, 2)
 

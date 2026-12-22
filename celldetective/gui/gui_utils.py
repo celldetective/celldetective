@@ -1043,6 +1043,43 @@ class RadiusLineEdit(NumberLineEdit):
         self.setPlaceholderText("full frame")
 
 
+class CameraOffsetLineEdit(NumberLineEdit):
+    """
+    Camera black level of the background corrections, 0 by default.
+
+    A subtraction cancels it, so a layout disables the field when it has no effect. A disabled
+    field reads as None, whatever it holds.
+    """
+
+    INVALID = "The offset must be a number, or empty."
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__("0", *args, **kwargs)
+        self.setPlaceholderText("camera black level")
+        self.setToolTip(
+            "Camera black level, taken off the image and the background.\n"
+            "Only used by a division: a subtraction cancels it."
+        )
+
+    def value(self) -> Optional[float]:
+        """
+        Read the value.
+
+        Returns
+        -------
+        float or None
+            The value, or None if the field is disabled or empty.
+
+        Raises
+        ------
+        ValueError
+            If the field is enabled and does not hold a valid number.
+        """
+        if not self.isEnabled():
+            return None
+        return super().value()
+
+
 class ThresholdLineEdit(NumberLineEdit):
     """
     A custom QLineEdit widget to manage and validate threshold values.

@@ -112,28 +112,21 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
             )
             self.viewer.show()
 
-    def generate_instructions(self):
-        """Generate the instructions dictionary."""
+    def generate_instructions(self) -> bool:
+        """
+        Generate the instructions dictionary.
 
-        if self.operation_layout.subtract_btn.isChecked():
-            operation = "subtract"
-        else:
-            operation = "divide"
-            clip = None
+        Returns
+        -------
+        bool
+            False if the distance or offset is invalid, in which case a warning is shown.
+        """
 
-        if (
-            self.operation_layout.clip_btn.isChecked()
-            and self.operation_layout.subtract_btn.isChecked()
-        ):
-            clip = True
-        else:
-            clip = False
+        if not super().generate_instructions():
+            return False
 
-        self.instructions = {
-            "target_channel": self.channels_cb.currentText(),
-            "correction_type": "local",
-            "model": self.models_cb.currentText(),
-            "distance": int(self.threshold_le.get_threshold()),
-            "operation": operation,
-            "clip": clip,
-        }
+        # The threshold field holds the distance, and nothing is fitted to downsample.
+        del self.instructions["downsample"]
+        self.instructions["distance"] = int(self.instructions.pop("threshold_on_std"))
+        self.instructions["correction_type"] = "local"
+        return True

@@ -29,6 +29,8 @@ from art import tprint
 from typing import Optional, Union, Dict, Any, List
 import gc
 from celldetective.measure import (
+    blank_skipped_channels,
+    image_for_isotropic,
     measure_features,
     measure_isotropic_intensity,
     center_of_mass_to_abs_coordinates,
@@ -382,6 +384,11 @@ class MeasurementProcess(Process):
                         ].copy()
 
                 if self.do_features:
+                    raw_img = img
+                    if self.background_correction and img is not None:
+                        # Corrected in place, for the isotropic measurements below: an
+                        # integer image cannot hold the correction.
+                        img = img.astype(float)
                     feature_table = measure_features(
                         img,
                         lbl,
@@ -391,7 +398,9 @@ class MeasurementProcess(Process):
                         haralick_options=self.haralick_options,
                         verbose=False,
                         normalisation_list=self.background_correction,
+                        frame=t,
                         spot_detection=self.spot_detection,
+                        spot_image=raw_img,
                     )
                     if self.trajectories is None:
                         positions_at_t = _extract_coordinates_from_features(
@@ -403,6 +412,10 @@ class MeasurementProcess(Process):
                             "x": self.column_labels["x"],
                             "y": self.column_labels["y"],
                         }
+                    else:
+                        positions_at_t = blank_skipped_channels(
+                            positions_at_t, feature_table, self.channel_names
+                        )
                     feature_table.rename(
                         columns={
                             "centroid-1": "POSITION_X",
@@ -414,9 +427,14 @@ class MeasurementProcess(Process):
                 # Centred on the positions of the table, or, without one, on
                 # the centroids of the masks just measured.
                 if self.do_iso_intensities:
+                    iso_img = img
+                    if self.do_features and self.background_correction and img is not None:
+                        iso_img = image_for_isotropic(
+                            raw_img, img, lbl, self.background_correction, self.channel_names
+                        )
                     iso_table = measure_isotropic_intensity(
                         positions_at_t,
-                        img,
+                        iso_img,
                         channels=self.channel_names,
                         intensity_measurement_radii=self.intensity_measurement_radii,
                         column_labels=iso_column_labels,

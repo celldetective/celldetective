@@ -18,6 +18,24 @@ def create_circular_mask(h, w, center=None, radius=None):
     return mask
 
 
+@pytest.mark.parametrize("shape", [(1, 1), (1, 4), (2, 2)])
+def test_a_mask_without_inside_has_no_gradient_and_keeps_the_others(shape):
+    image = np.random.default_rng(0).uniform(1, 2, (40, 40, 1))
+    label = np.zeros((40, 40), dtype=int)
+    label[2 : 2 + shape[0], 2 : 2 + shape[1]] = 1
+    label[15:30, 15:30] = 2
+
+    table = measure_features(
+        image, label, features=["area", "intensity_radial_gradient"], channels=["first"]
+    )
+
+    gradient = table[[c for c in table if "radial" in c]]
+    assert table["area"].tolist() == [shape[0] * shape[1], 225]
+    assert gradient.shape[1] == 3
+    assert gradient.iloc[0].isna().all()
+    assert gradient.iloc[1].notna().all()
+
+
 def test_intensity_radial_gradient_positive_slope():
     """
     Test that intensity_radial_gradient correctly identifies a positive slope
