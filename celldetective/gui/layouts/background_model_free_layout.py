@@ -324,12 +324,7 @@ class BackgroundModelFreeCorrectionLayout(QGridLayout, Styles):
             opt_coef_range = None
             opt_radius = None
 
-        if self.operation_layout.subtract_btn.isChecked():
-            operation = "subtract"
-            clip = self.operation_layout.clip_btn.isChecked()
-        else:
-            operation = "divide"
-            clip = False
+        operation, clip = self.operation_layout.values()
 
         valid_offset, offset = self.camera_offset_le.value_or_warn()
         if not valid_offset:

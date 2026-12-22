@@ -1331,8 +1331,8 @@ def local_normalisation(
         The input image to be normalized.
     labels : ndarray
         The label image defining cell regions.
-    background_intensity : pandas.DataFrame
-        DataFrame containing background intensity measurements for each cell.
+    background_intensity : dict of ndarray or pandas.DataFrame
+        Background intensity measurements for each cell, with its `label`.
     measurement : str, optional
         The name of the measurement column in `background_intensity` to use. Default is "intensity_median".
     operation : str, optional
@@ -1346,22 +1346,22 @@ def local_normalisation(
         The locally normalized image.
     """
 
-    backgrounds = dict(
-        zip(background_intensity["label"], background_intensity[measurement])
-    )
-    for cell in np.unique(labels):
-        if cell == 0:
-            continue
-        pixels = labels == cell
-        # A cell enclosed by others has no surroundings to measure: its background is unknown.
-        background = float(backgrounds.get(cell, np.nan))
+    in_cell = labels != 0
+    if operation in ("subtract", "divide") and np.any(in_cell):
+        # The background of each pixel, that of its cell. A cell enclosed by
+        # others has no surroundings to measure: its background is unknown.
+        cells, cell_of_pixel = np.unique(labels[in_cell], return_inverse=True)
+        backgrounds = pd.Series(
+            np.asarray(background_intensity[measurement], dtype=float),
+            index=np.asarray(background_intensity["label"]),
+        )
+        background = backgrounds.reindex(cells).to_numpy()[cell_of_pixel]
         if operation == "subtract":
-            image[pixels] = image[pixels].astype(float) - background
-        elif operation == "divide":
+            image[in_cell] = image[in_cell].astype(float) - background
+        else:
             # As the other corrections: the ratio means nothing without a positive background.
-            image[pixels] = (
-                image[pixels].astype(float) / background if background > 0 else np.nan
-            )
+            background[~(background > 0)] = np.nan
+            image[in_cell] = image[in_cell].astype(float) / background
     if clip:
         image[image <= 0.0] = 0.0
 

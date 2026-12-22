@@ -122,36 +122,11 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
             False if the distance or offset is invalid, in which case a warning is shown.
         """
 
-        # None once the field warned it is invalid.
-        distance = self.threshold_le.get_threshold()
-        if distance is None:
+        if not super().generate_instructions():
             return False
 
-        valid_offset, offset = self.camera_offset_le.value_or_warn()
-        if not valid_offset:
-            return False
-
-        if self.operation_layout.subtract_btn.isChecked():
-            operation = "subtract"
-        else:
-            operation = "divide"
-            clip = None
-
-        if (
-            self.operation_layout.clip_btn.isChecked()
-            and self.operation_layout.subtract_btn.isChecked()
-        ):
-            clip = True
-        else:
-            clip = False
-
-        self.instructions = {
-            "target_channel": self.channels_cb.currentText(),
-            "correction_type": "local",
-            "model": self.models_cb.currentText(),
-            "distance": int(distance),
-            "operation": operation,
-            "clip": clip,
-            "offset": offset,
-        }
+        # The threshold field holds the distance, and nothing is fitted to downsample.
+        del self.instructions["downsample"]
+        self.instructions["distance"] = int(self.instructions.pop("threshold_on_std"))
+        self.instructions["correction_type"] = "local"
         return True
