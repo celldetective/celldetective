@@ -38,7 +38,7 @@ from celldetective.utils.data_cleaning import (
 from scipy.spatial.distance import cdist
 from scipy.ndimage import binary_dilation, distance_transform_edt, find_objects
 from celldetective.utils.image_loaders import (
-    locate_labels,
+    locate_labels_lazy,
     locate_stack,
     locate_stack_lazy,
 )
@@ -952,8 +952,8 @@ def _neighborhood_at_position(
         )
     else:
         metrics = ["inclusive", "intermediate"]
-        labelsA = locate_labels(pos, population=population[0])
-        labelsB = None if mode == "self" else locate_labels(pos, population=population[1])
+        labelsA = locate_labels_lazy(pos, population=population[0])
+        labelsB = None if mode == "self" else locate_labels_lazy(pos, population=population[1])
 
         # Intensity stack (T, Y, X, C) for the contact-site intensity, read
         # frame by frame when it can be memory-mapped.
@@ -1494,9 +1494,9 @@ def mask_contact_neighborhood(
     setB : pandas.DataFrame
         Trajectory or position set B.
     labelsA : list of ndarray
-            List of label images for set A.
+            Label images for set A, one per frame (`locate_labels_lazy` reads them one at a time).
     labelsB : list of ndarray
-            List of label images for set B. None for a self neighborhood.
+            Label images for set B, one per frame. None for a self neighborhood.
     distance : float or list of float
             Distance in pixels up to which masks are in contact.
     mode : str, optional
@@ -1586,11 +1586,13 @@ def mask_contact_neighborhood(
         if len(setA_t) == 0 or len(setB_t) == 0:
             continue
 
+        # Read once for the frame (lazy labels are read here).
+        labelsA_t, labelsB_t = labelsA[t], labelsB[t]
         maps = _compute_mask_contact_dist_maps(
             setA_t,
             setB_t,
-            labelsA[t],
-            labelsB[t],
+            labelsA_t,
+            labelsB_t,
             distances,
             mode=mode,
             column_labelsA=cl[0],
@@ -1631,8 +1633,8 @@ def mask_contact_neighborhood(
                     setA,
                     setA_t,
                     setB_t,
-                    labelsA[t],
-                    labelsB[t],
+                    labelsA_t,
+                    labelsB_t,
                     image_t,
                     channel_names,
                     dist_map,

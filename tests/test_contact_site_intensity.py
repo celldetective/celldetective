@@ -329,3 +329,48 @@ class TestMeasureContactSiteIntensity:
         assert isinstance(result, dict)
         assert len(result) == len(self.channel_names) * 3
         assert all(np.isnan(v) for v in result.values())
+
+
+# ---------------------------------------------------------------------------
+# Label images read from disk
+# ---------------------------------------------------------------------------
+
+def test_lazy_labels_match_the_loaded_ones(tmp_path):
+    from tifffile import imwrite
+
+    from celldetective.utils.image_loaders import locate_labels, locate_labels_lazy
+
+    folder = tmp_path / "labels_targets"
+    folder.mkdir()
+    for t in (0, 1, 2, 10):
+        imwrite(str(folder / f"{t:04d}.tif"), np.full((8, 9), t, dtype=np.uint16))
+    for population in ("target", "Targets"):
+        lazy, loaded = (f(str(tmp_path), population=population) for f in (locate_labels_lazy, locate_labels))
+        assert len(lazy) == len(loaded) == 4
+        assert all(np.array_equal(lazy[t], loaded[t]) for t in range(4))
+    assert len(locate_labels_lazy(str(tmp_path), population="nobody")) == 0
+
+
+def test_contact_neighborhood_reads_each_label_image_once():
+    """Whatever the number of distances: the frames are not kept, nor read again."""
+    lA, lB = make_adjacent_labels(60)
+    reads = []
+
+    class Labels:
+        def __init__(self, name, image):
+            self.name, self.image = name, image
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, t):
+            reads.append((self.name, t))
+            return self.image
+
+    frames = [make_cell_dfs([1], [2], [1], [2], frame=t) for t in range(3)]
+    dfA, dfB = (pd.concat(tables, ignore_index=True) for tables in zip(*frames))
+    mask_contact_neighborhood(
+        dfA, dfB, Labels("A", lA), Labels("B", lB), [3, 5, 8],
+        intensity_images=[make_intensity(60, n_channels=1)] * 3, channel_names=["ch0"],
+    )
+    assert reads == [(name, t) for t in range(3) for name in "AB"]

@@ -162,6 +162,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behind a progress window with a "Cancel" button, instead of freezing the
   interface for the whole analysis. An analysis that fails no longer stops the
   ones after it.
+- Contact neighborhoods, and the contact-site intensities of the pairs, read
+  the label images one frame at a time instead of loading every frame: the
+  memory they take no longer grows with the length of the movie. The movie is
+  read the same way when it is not compressed (`locate_labels_lazy`).
 - Contact and circle neighborhoods, their counts and the local background
   correction take a fraction of the time on fields with many cells.
 - A list of preprocessing corrections runs in one progress window, as the process

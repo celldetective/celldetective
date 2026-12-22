@@ -28,7 +28,7 @@ import pandas as pd
 import numpy as np
 from celldetective.utils.maths import derivative
 from celldetective.utils.data_cleaning import extract_identity_col
-from celldetective.utils.image_loaders import locate_labels, locate_stack
+from celldetective.utils.image_loaders import locate_labels_lazy, locate_stack, locate_stack_lazy
 from celldetective.neighborhood import _contact_site_mask
 import os
 import subprocess
@@ -547,16 +547,17 @@ def measure_pair_signals_at_position(
     contact_border = int(neighborhood_protocol.get("contact_border", 3))
     labelsA_all = None
     labelsB_all = None
-    intensity_stack = None  # list of (H, W, C) arrays, one per frame
+    intensity_stack = None  # (T, H, W, C)
 
     if channel_names:
         try:
-            labelsA_all = locate_labels(pos, population=reference_population)
+            # Read frame by frame (the movie when it can be memory-mapped).
+            labelsA_all = locate_labels_lazy(pos, population=reference_population)
             if neighbor_population != reference_population:
-                labelsB_all = locate_labels(pos, population=neighbor_population)
-            raw_stack = locate_stack(pos)  # (T, H, W, C)
-            if raw_stack is not None:
-                intensity_stack = [raw_stack[t] for t in range(raw_stack.shape[0])]
+                labelsB_all = locate_labels_lazy(pos, population=neighbor_population)
+            intensity_stack = locate_stack_lazy(pos)
+            if intensity_stack is None:
+                intensity_stack = locate_stack(pos)
         except Exception as e:
             logger.warning(f"Could not load labels/stack for contact-site intensity: {e}")
             channel_names = None  # disable gracefully
@@ -575,6 +576,9 @@ def measure_pair_signals_at_position(
     # -------------------------------------------------------------------------
 
     relative_measurements: list = []
+    # The contacts to measure at each frame: (row of the pair, mask of the
+    # reference cell, mask of the neighbor).
+    contacts: Dict[int, List[Tuple[dict, int, int]]] = {}
 
     for tid, group in df_reference.groupby(ref_id_col):
         try:
@@ -705,17 +709,10 @@ def measure_pair_signals_at_position(
 
                     # Contact-site intensity (mask_contact only, cells in contact)
                     if channel_names and in_neighborhood and intensity_stack is not None:
-                        lA_t = labelsA_all[t] if labelsA_all is not None and t < len(labelsA_all) else None
-                        lB_t = labelsB_all[t] if labelsB_all is not None and t < len(labelsB_all) else lA_t
-                        img_t = intensity_stack[t] if t < len(intensity_stack) else None
                         ref_cid = ref_class_lookup.get((tid, t))
                         neigh_cid = neigh_class_lookup.get((nc, t))
-                        if lA_t is not None and img_t is not None and ref_cid is not None and neigh_cid is not None:
-                            contact_stats = _measure_contact_site_intensity(
-                                lA_t, lB_t, ref_cid, neigh_cid,
-                                img_t, channel_names, contact_border,
-                            )
-                            row.update(contact_stats)
+                        if ref_cid is not None and neigh_cid is not None:
+                            contacts.setdefault(t, []).append((row, ref_cid, neigh_cid))
 
                     relative_measurements.append(row)
 
@@ -725,6 +722,20 @@ def measure_pair_signals_at_position(
                 f"found ({e}). Its pair measurements will be missing."
             )
             continue
+
+    # Measured after the pairs, frame by frame, to hold a single frame in memory.
+    for t, contacts_at_t in sorted(contacts.items()):
+        if t >= len(labelsA_all) or t >= len(intensity_stack):
+            continue
+        lA_t = labelsA_all[t]
+        lB_t = labelsB_all[t] if labelsB_all is not None and t < len(labelsB_all) else lA_t
+        img_t = np.asarray(intensity_stack[t])
+        for row, ref_cid, neigh_cid in contacts_at_t:
+            row.update(
+                _measure_contact_site_intensity(
+                    lA_t, lB_t, ref_cid, neigh_cid, img_t, channel_names, contact_border
+                )
+            )
 
     return pd.DataFrame(relative_measurements)
 

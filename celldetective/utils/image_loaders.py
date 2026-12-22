@@ -1,6 +1,7 @@
 import gc
 import json
 import os
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from glob import glob
 from typing import Callable, Optional, List, Union, Tuple, Dict, Any
@@ -286,6 +287,55 @@ def locate_stack_lazy(position: str, prefix: Optional[str] = None) -> Optional[A
         return None
 
 
+class LabelFiles(Sequence):
+    """
+    The label images of a position, one per frame, read from disk each time
+    one is indexed: like the array of `locate_labels`, without holding the
+    movie in memory. Go through it frame by frame, keeping the image as long
+    as it is needed.
+    """
+
+    def __init__(self, paths: List[str]) -> None:
+        self.paths = list(paths)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, frame: int) -> np.ndarray:
+        return imread(self.paths[frame].replace("\\", "/"))
+
+
+def _label_paths(position: str, population: str) -> List[str]:
+    """The label images of a population at a position, in the order of the frames."""
+    if not position.endswith(os.sep):
+        position += os.sep
+    folder = population.lower()
+    if folder in ("target", "effector"):
+        folder += "s"
+    elif folder not in ("targets", "effectors"):
+        folder = population
+    return natsorted(glob(position + os.sep.join([f"labels_{folder}", "*.tif"])))
+
+
+def locate_labels_lazy(position: str, population: str = "target") -> LabelFiles:
+    """
+    The label images of a population at a position, read one at a time.
+
+    Parameters
+    ----------
+    position : str
+        Path to the position directory containing the label images.
+    population : str, optional
+        The population, as in `locate_labels`.
+
+    Returns
+    -------
+    LabelFiles
+        The images, in the same order as in the array of `locate_labels`.
+    """
+    return LabelFiles(_label_paths(position, population))
+
+
 def locate_labels(
     position: str,
     population: str = "target",
@@ -350,22 +400,7 @@ def locate_labels(
 
     """
 
-    if not position.endswith(os.sep):
-        position += os.sep
-
-    if population.lower() == "target" or population.lower() == "targets":
-        label_path = natsorted(
-            glob(position + os.sep.join(["labels_targets", "*.tif"]))
-        )
-    elif population.lower() == "effector" or population.lower() == "effectors":
-        label_path = natsorted(
-            glob(position + os.sep.join(["labels_effectors", "*.tif"]))
-        )
-    else:
-        label_path = natsorted(
-            glob(position + os.sep.join([f"labels_{population}", "*.tif"]))
-        )
-
+    label_path = _label_paths(position, population)
     label_names = [os.path.split(lbl)[-1] for lbl in label_path]
     name_to_idx = {name: i for i, name in enumerate(label_names)}
 
