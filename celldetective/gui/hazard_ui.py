@@ -12,7 +12,6 @@ import numpy as np
 import pandas as pd
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QApplication,
     QCheckBox,
     QComboBox,
     QLabel,
@@ -31,7 +30,6 @@ from celldetective.hazard import (
     neighborhoods_of,
     condition_covariates,
     effect_of,
-    encode_conditions,
     event_name,
 )
 from celldetective.gui.annotator_common import NON_SIGNAL_COLUMNS
@@ -754,7 +752,7 @@ class ConfigHazard(ResultWindows, SelectedTables, CelldetectiveWidget):
         return [combo.itemText(i) for i in combo.getSelectedIndices()]
 
     def run(self):
-        from celldetective.hazard import fit_hazard_per_neighborhood
+        from celldetective.processes.analyses import hazard_analysis
 
         population = self.population_cb.currentText()
         neighborhoods = self.selected(self.neighborhood_cb)
@@ -781,114 +779,86 @@ class ConfigHazard(ResultWindows, SelectedTables, CelldetectiveWidget):
         if not (valid_calibration and valid_penalty):
             return
 
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            reference = self.load(population)
-            if reference is None:
-                raise ValueError("No table could be loaded for the selection.")
-            query = self.query_le.text().strip()
-            if query:
-                reference = reference.query(query)
-            reference, covariates = encode_conditions(reference, covariates, self.condition_options)
-            extra = [c for c in covariates if c not in CONTACT_COVARIATES]
-            split = self.split_cb.currentText()
-            options = {
-                "origin": None if self.origin_cb.currentText() == "first frame" else self.origin_cb.currentText(),
+        split = self.split_cb.currentText()
+        origin = self.origin_cb.currentText()
+        strata = self.strata_cb.currentText()
+        rates = episodes = None
+        if self.rates_check.isChecked():
+            rates = {"max_levels": self.levels_sb.value(), "query": self.interval_query_le.text().strip()}
+        if self.episodes_check.isChecked():
+            try:
+                bins = [float(b) for b in self.bins_le.text().replace(";", ",").split(",") if b.strip()]
+            except ValueError:
+                generic_message("The classes of duration must be numbers separated by commas.")
+                return
+            episodes = {"max_gap": self.gap_sb.value(), "window": self.window_sb.value(),
+                        "align": self.align_cb.currentText(), "bins": bins}
+        results = self.run_analysis(
+            hazard_analysis,
+            "Hazard model",
+            selection=self.selection(),
+            population=population,
+            neighborhoods=neighborhoods,
+            event=event,
+            covariates=covariates,
+            condition_options=self.condition_options,
+            options={
+                "origin": None if origin == "first frame" else origin,
                 "frame_to_min": frame_to_min,
                 "duration_unit": self.unit_cb.currentText(),
-                "extra_covariates": extra,
-                "strata": None if self.strata_cb.currentText() == "none" else [self.strata_cb.currentText()],
+                "strata": None if strata == "none" else [strata],
                 "penalizer": penalizer or 0.0,
                 "standardize": self.standardize_check.isChecked(),
                 "split_by": None if split == "none" else split,
-            }
-            summary, tables = fit_hazard_per_neighborhood(
-                reference, neighborhoods, event, covariates, lag=self.lag_sb.value(), return_tables=True, **options
-            )
-            self.show_table(summary, f"Hazard of {event_name(event)}: {population}")
-            if "hazard_ratio" in summary.columns and summary["hazard_ratio"].notna().any():
-                self.show_figure(forest_plot(summary), "Hazard ratios")
-            else:
-                generic_message("No model could be fitted: see the error column of the table.")
-
-            if self.scan_sb.value() > 0:
-                self.run_lag_scan(reference, neighborhoods, event, covariates, population, options)
-
-            first = neighborhoods[0] if neighborhoods else "none"
-            if self.long_table_check.isChecked() and first in tables:
-                self.show_table(tables[first], f"Long table: {first}")
-
-            if self.rates_check.isChecked():
-                # Unsplit, the long table of the fit is the one of the rates.
-                long = tables.get(first) if options["split_by"] is None else None
-                self.run_rates(reference, neighborhoods[0] if neighborhoods else None, event, covariates,
-                               population, options, long=long)
-
-            if self.episodes_check.isChecked():
-                self.run_episodes(reference, population, neighborhoods[0], event)
-        except Exception as e:
-            logger.exception("Hazard analysis failed.")
-            generic_message(f"The analysis failed: {e}")
-        finally:
-            QApplication.restoreOverrideCursor()
-
-    def run_lag_scan(self, reference, neighborhoods, event, covariates, population, options):
-        from celldetective.hazard import PER_FRAME_CONTACT, delay_range, fit_delay_range, fit_hazard_per_lag
-
-        name = event_name(event)
-        scan = fit_hazard_per_lag(reference, neighborhoods, event, covariates, range(self.scan_sb.value() + 1),
-                                  **options)
-        self.show_table(scan, f"Lag scan of the hazard of {name}: {population}")
-        ranges = None
-        if self.delay_range_check.isChecked() and neighborhoods:
-            # The contact per frame of the model, in_contact unless another is checked.
-            contact = next((c for c in covariates if c in PER_FRAME_CONTACT), "in_contact")
-            table_options = {k: options[k] for k in ("origin", "frame_to_min", "duration_unit")}
-            surface = fit_delay_range(reference, neighborhoods[0], event, self.scan_sb.value(), covariate=contact,
-                                      strata=options["strata"], penalizer=options["penalizer"],
-                                      split_by=options["split_by"], **table_options)
-            ranges = delay_range(surface)
-            self.show_table(ranges, f"Range of delays of {name}: {population}, {contact}")
-            self.show_figure(delay_range_plot(surface, ranges), "Range of delays")
-        if "hazard_ratio" in scan.columns and scan["hazard_ratio"].notna().any():
-            # The range shaded when it is that of the only series.
-            single = scan["neighborhood"].nunique() == 1
-            self.show_figure(lag_plot(scan, ranges if single else None), "Hazard ratios by lag")
-
-    def run_rates(self, reference, neighborhood, event, covariates, population, options, long=None):
-        from celldetective.hazard import event_rates, time_varying_table
-
-        if long is None:
-            table_options = {k: options[k] for k in ("origin", "frame_to_min", "duration_unit", "extra_covariates")}
-            long = time_varying_table(reference, neighborhood, event, lag=self.lag_sb.value(), **table_options)
-        split = options["split_by"]
-        if split is not None and split not in long.columns:
-            # The conditions are those of the wells (unless also a covariate).
-            long = long.merge(reference.groupby("well")[split].first(), left_on="well", right_index=True)
-        query = self.interval_query_le.text().strip()
-        if query:
-            long = long.query(query)
-        rates = event_rates(long, covariates, max_levels=self.levels_sb.value(), split_by=split)
-        name = event_name(event)
-        self.show_table(rates, f"Rate of {name} by covariate: {population}")
-        self.show_figure(rate_plot(rates, name), f"Rate of {name} by covariate")
-
-    def run_episodes(self, reference: pd.DataFrame, population: str, neighborhood: str, event: str):
-        from celldetective.hazard import binned_event_fraction, episode_outcomes
-        from celldetective.utils.data_cleaning import collapse_pairs_by_episode
-
-        pairs = self.load("pairs")
-        if pairs is None or f"status_{neighborhood}" not in pairs.columns:
-            generic_message(f"The pairs of {neighborhood} were not measured.")
-            return
-        pairs = pairs[pairs["reference_population"] == population]
-        episodes = collapse_pairs_by_episode(pairs, neighborhood, max_gap=self.gap_sb.value())
-        window, align = self.window_sb.value(), self.align_cb.currentText()
-        outcomes = episode_outcomes(episodes, reference, event, window=window, align=align)
-        bins = [float(b) for b in self.bins_le.text().replace(";", ",").split(",") if b.strip()]
-        binned = binned_event_fraction(outcomes, bins)
-        self.show_table(outcomes, f"Contact episodes: {neighborhood}")
-        self.show_figure(
-            dose_response_plot(binned, event_name(event), window, align), "Event after contact episodes"
+            },
+            lag=self.lag_sb.value(),
+            query=self.query_le.text().strip(),
+            max_scan_lag=self.scan_sb.value(),
+            delay_ranges=self.delay_range_check.isChecked(),
+            long_table=self.long_table_check.isChecked(),
+            rates=rates,
+            episodes=episodes,
         )
+        if results is not None:  # neither cancelled nor failed
+            self.show_results(results, population, neighborhoods, event_name(event), episodes)
 
+    def show_results(self, results: dict, population: str, neighborhoods: List[str], event: str,
+                     episodes: Optional[dict]) -> None:
+        """Show what `celldetective.processes.analyses.hazard_analysis` computed."""
+        errors = list(results["errors"])
+        first = neighborhoods[0] if neighborhoods else "none"
+
+        def any_fit(table):
+            return "hazard_ratio" in table.columns and table["hazard_ratio"].notna().any()
+
+        if "summary" in results:
+            self.show_table(results["summary"], f"Hazard of {event}: {population}")
+            if any_fit(results["summary"]):
+                self.show_figure(forest_plot(results["summary"]), "Hazard ratios")
+            else:
+                errors.insert(0, "No model could be fitted: see the error column of the table.")
+
+        ranges = results.get("ranges")
+        if "scan" in results:
+            self.show_table(results["scan"], f"Lag scan of the hazard of {event}: {population}")
+        if ranges is not None:
+            self.show_table(ranges, f"Range of delays of {event}: {population}, {results['contact']}")
+            self.show_figure(delay_range_plot(results["surface"], ranges), "Range of delays")
+        if "scan" in results and any_fit(results["scan"]):
+            # The range shaded when it is that of the only series.
+            single = results["scan"]["neighborhood"].nunique() == 1
+            self.show_figure(lag_plot(results["scan"], ranges if single else None), "Hazard ratios by lag")
+
+        if "long" in results:
+            self.show_table(results["long"], f"Long table: {first}")
+        if "rates" in results:
+            self.show_table(results["rates"], f"Rate of {event} by covariate: {population}")
+            self.show_figure(rate_plot(results["rates"], event), f"Rate of {event} by covariate")
+        if "outcomes" in results:
+            self.show_table(results["outcomes"], f"Contact episodes: {first}")
+            self.show_figure(
+                dose_response_plot(results["binned"], event, episodes["window"], episodes["align"]),
+                "Event after contact episodes",
+            )
+        if errors:
+            generic_message("\n".join(errors))

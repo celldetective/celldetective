@@ -189,7 +189,8 @@ Fit the model
        per minute of contact in the **duration unit**;
    *   **show the long table**, to see the data the model is fitted on.
 
-#. Click **Submit** (8).
+#. Click **Submit** (8). A progress window follows the fits; **Cancel** stops
+   them without any result.
 
 
 Read the results

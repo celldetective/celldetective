@@ -210,3 +210,17 @@ def test_per_condition_tells_the_conditions_apart(attracted, blind):
 def test_per_condition_needs_the_column(attracted):
     with pytest.raises(KeyError):
         per_condition(arrival_test, *attracted, "antibody", CONTACT)
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["pooled", "per condition"])
+def test_the_progress_reaches_the_end(attracted, split):
+    targets, effectors = (table.assign(dose=table["position"]) for table in attracted)
+    for test, args in ((arrival_test, (CONTACT,)), (approach_bias, (CONTACT,)), (nearest_target_distances, ()),
+                       (pair_correlation, ()), (population_distance, ())):
+        seen = []
+        options = dict(shape=SIZE, n_shifts=2, progress_callback=lambda done, total: seen.append(done / total))
+        if split:
+            per_condition(test, targets, effectors, "dose", *args, **options)
+        else:
+            test(targets, effectors, *args, **options)
+        assert seen == sorted(set(seen)) and seen[-1] == 1

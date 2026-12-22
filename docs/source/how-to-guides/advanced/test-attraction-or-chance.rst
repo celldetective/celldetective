@@ -81,6 +81,10 @@ Test the attraction
     after the first kills, say), set **time windows**: each window is
     compared with the shifted tracks over the same frames, and the curves are
     colored from early to late.
+5.  Click **Submit**. A progress window follows the computation, which takes
+    minutes on many positions: its time grows with the number of cells, of
+    frames and of **shifted copies**. **Cancel** stops it without any result;
+    try a few shifted copies first.
 
 
 Compare conditions

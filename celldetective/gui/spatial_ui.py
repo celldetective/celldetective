@@ -299,6 +299,16 @@ class PositionViewer(FigureCanvas):
         self.canvas.draw_idle()
 
 
+# The plot of each analysis of `celldetective.processes.analyses.spatial_analysis`.
+_PLOTS = {
+    "arrivals": arrival_plot,
+    "heading": approach_plot,
+    "nearest distances": nearest_distance_plot,
+    "pair correlation": pair_correlation_plot,
+    "population distance": population_distance_plot,
+}
+
+
 class ConfigSpatial(ResultWindows, SelectedTables, CelldetectiveWidget):
     """
     Relate the positions of two populations on the wells and positions
@@ -455,7 +465,7 @@ class ConfigSpatial(ResultWindows, SelectedTables, CelldetectiveWidget):
             QApplication.restoreOverrideCursor()
 
     def run(self) -> None:
-        from celldetective import attraction
+        from celldetective.processes.analyses import spatial_analysis
 
         reference, moving = self.reference_cb.currentText(), self.moving_cb.currentText()
         if reference == moving:
@@ -466,37 +476,28 @@ class ConfigSpatial(ResultWindows, SelectedTables, CelldetectiveWidget):
             generic_message("Check at least one analysis.")
             return
         contact = self.contact_sb.value()
-        max_distance = self.max_distance_sb.value() or 5 * contact
-        time_bins = self.windows_sb.value() if self.windows_sb.value() > 1 else None
-        shifts = self.shifts_sb.value()
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            targets, effectors = self.load(reference), self.load(moving)
-            if targets is None or effectors is None:
-                raise ValueError("No table could be loaded for the selection.")
-            common = dict(shape=self.shape, n_shifts=shifts, time_bins=time_bins)
-            far = dict(max_distance=max_distance, **common)
-            runs = {
-                "arrivals": (attraction.arrival_test, (contact,), common, arrival_plot),
-                "heading": (attraction.approach_bias, (contact,), far, approach_plot),
-                "nearest distances": (attraction.nearest_target_distances, (), far, nearest_distance_plot),
-                "pair correlation": (attraction.pair_correlation, (), far, pair_correlation_plot),
-                "population distance": (attraction.population_distance, (), common, population_distance_plot),
-            }
-            split = self.split_cb.currentText()
-            for name in chosen:
-                test, args, options, plot = runs[name]
-                title = f"{name.capitalize()}: {moving} to {reference}"
-                if split == "none":
-                    result = test(targets, effectors, *args, **options)
-                else:
-                    result = attraction.per_condition(test, targets, effectors, self.conditions[split], *args,
-                                                      **options)
-                    title += f", per {split}"
-                self.show_table(result, title)
-                self.show_figure(plot(result, condition_name=None if split == "none" else split), title)
-        except Exception as e:
-            logger.exception("Spatial analysis failed.")
-            generic_message(f"The analysis failed: {e}")
-        finally:
-            QApplication.restoreOverrideCursor()
+        split = self.split_cb.currentText()
+        results = self.run_analysis(
+            spatial_analysis,
+            "Spatial relations",
+            selection=self.selection(),
+            reference=reference,
+            moving=moving,
+            tests=chosen,
+            contact_distance=contact,
+            max_distance=self.max_distance_sb.value() or 5 * contact,
+            shape=self.shape,
+            n_shifts=self.shifts_sb.value(),
+            time_bins=self.windows_sb.value() if self.windows_sb.value() > 1 else None,
+            condition=None if split == "none" else self.conditions[split],
+        )
+        if results is None:  # cancelled or failed
+            return
+        for name, table in results["tables"].items():
+            title = f"{name.capitalize()}: {moving} to {reference}"
+            if split != "none":
+                title += f", per {split}"
+            self.show_table(table, title)
+            self.show_figure(_PLOTS[name](table, condition_name=None if split == "none" else split), title)
+        if results["errors"]:
+            generic_message("Some analyses failed.\n" + "\n".join(results["errors"]))

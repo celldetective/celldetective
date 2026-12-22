@@ -15,6 +15,7 @@ import pytest
 
 from celldetective.utils.synthetic_interactions import simulate_interactions
 from tests import test_interactions as ti
+from tests.gui.test_analysis_process import run_inline
 
 SHAPE = (320, 320)
 
@@ -49,6 +50,8 @@ def window(qtbot, experiment):
     w = ConfigSpatial(SimpleNamespace(exp_dir=experiment, parent_window=control))
     qtbot.addWidget(w)
     shown = {"tables": [], "figures": []}
+    # In this process, but through pickles as the real one: its start is slow.
+    w.run_analysis = run_inline
     w.show_table = lambda df, title: shown["tables"].append((title, df))
     w.show_figure = lambda fig, title: shown["figures"].append((title, fig))
     return w, shown
@@ -106,6 +109,37 @@ def test_window_refuses_one_population_twice(window, monkeypatch):
     w.moving_cb.setCurrentText("targets")
     w.run()
     assert said and not shown["tables"]
+
+
+def test_a_failed_analysis_does_not_lose_the_others(window, monkeypatch):
+    from celldetective import attraction
+
+    def broken(*args, **kwargs):
+        raise ValueError("no luck")
+
+    w, shown = window
+    said = []
+    monkeypatch.setattr("celldetective.gui.spatial_ui.generic_message", said.append)
+    monkeypatch.setattr(attraction, "arrival_test", broken)
+    w.shifts_sb.setValue(9)
+    w.run()
+    assert [t for t, _ in shown["tables"]] == ["Pair correlation: effectors to targets"]
+    assert len(said) == 1 and "Arrivals: no luck" in said[0]
+
+
+def test_window_runs_in_a_process(window):
+    """The analysis as the user runs it: same result as in this process."""
+    from celldetective.gui.gui_utils import ResultWindows
+
+    w, shown = window
+    w.shifts_sb.setValue(9)
+    w.run()
+    w.run_analysis = lambda *args, **options: ResultWindows.run_analysis(w, *args, **options)
+    w.run()
+    here, there = shown["tables"][:2], shown["tables"][2:]
+    assert [t for t, _ in there] == [t for t, _ in here]
+    for (_, a), (_, b) in zip(here, there):
+        pd.testing.assert_frame_equal(a, b)
 
 
 def test_viewer_moves_through_the_frames(qtbot, experiment):

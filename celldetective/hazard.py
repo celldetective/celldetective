@@ -42,7 +42,7 @@ Examples
 """
 
 import warnings
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -790,6 +790,7 @@ def fit_hazard_per_lag(
     event: str,
     covariates: Sequence[str],
     lags: Sequence[int],
+    progress_callback: Optional[Callable[[int, int], None]] = None,
     **options,
 ) -> pd.DataFrame:
     """
@@ -811,6 +812,8 @@ def fit_hazard_per_lag(
         As in :func:`fit_hazard_per_neighborhood`.
     lags : sequence of int
         The lags to fit, in frames, e.g. ``range(13)``.
+    progress_callback : callable, optional
+        Called with the number of lags done and their total.
     **options
         Passed to :func:`fit_hazard_per_neighborhood` (``strata``,
         ``penalizer``, ``split_by``...) and :func:`time_varying_table`
@@ -828,10 +831,12 @@ def fit_hazard_per_lag(
     if not lags:
         raise ValueError("No lag to fit.")
     summaries = []
-    for lag in lags:
+    for i, lag in enumerate(lags):
         summary = fit_hazard_per_neighborhood(reference, neighborhoods, event, covariates, lag=lag, **options)
         summary.insert(0, "lag", lag)
         summaries.append(summary)
+        if progress_callback is not None:
+            progress_callback(i + 1, len(lags))
     return pd.concat(summaries, ignore_index=True)
 
 
@@ -877,6 +882,7 @@ def fit_delay_range(
     strata: Optional[Sequence[str]] = None,
     penalizer: float = 0.0,
     split_by: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
     **table_options,
 ) -> pd.DataFrame:
     """
@@ -909,6 +915,8 @@ def fit_delay_range(
         As in :func:`fit_hazard`.
     split_by : str, optional
         A column of the reference table: one surface per value.
+    progress_callback : callable, optional
+        Called with the number of fits done and their total.
     **table_options
         Passed to :func:`time_varying_table` (``origin``, ...).
 
@@ -937,6 +945,8 @@ def fit_delay_range(
     # The contact history reaches back before the origin the cells are followed from.
     history_options = {k: v for k, v in table_options.items() if k != "origin"}
     lags = list(range(max_lag + 1))
+    n_fits = len(groups) * len(lags) * (len(lags) + 1) // 2
+    done = 0
     surfaces = []
     for condition, cells in groups:
         table = time_varying_table(cells, neighborhood, event, lag=max_lag, **table_options)
@@ -961,6 +971,9 @@ def fit_delay_range(
                 except Exception as e:
                     logger.debug(f"No fit of the range [{lo}, {hi}]: {e}")
                 rows.append(row)
+                done += 1
+                if progress_callback is not None:
+                    progress_callback(done, n_fits)
         surface = pd.DataFrame(rows)
         surface["delta"] = surface["log_likelihood"] - surface["log_likelihood"].max()
         surface["in_region"] = surface["delta"] >= -drop

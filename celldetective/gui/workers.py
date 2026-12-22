@@ -494,9 +494,12 @@ class GenericProgressWindow(CelldetectiveDialog):
             Arguments for the process.
         label_text : str, optional
             The label text.
+
+        The result the process sends, if any, is kept in ``output``.
         """
 
         super().__init__()
+        self.output = None
 
         self.setWindowTitle(f"{title}")
         self.__process = process
@@ -521,6 +524,7 @@ class GenericProgressWindow(CelldetectiveDialog):
         self.__runner.signals.finished.connect(self.__on_finished)
         self.__runner.signals.error.connect(self.__on_error)
         self.__runner.signals.update_status.connect(self.__label.setText)
+        self.__runner.signals.result.connect(self.__on_result)
 
         # Connect update_pos for generic progress (Runner maps generic list progress to update_pos)
         self.__runner.signals.update_pos.connect(self.progress_bar.setValue)
@@ -575,6 +579,10 @@ class GenericProgressWindow(CelldetectiveDialog):
         self.__runner.close()
         logger.info("\n Job cancelled... Abort.")
         self.reject()
+
+    def __on_result(self, result: Any) -> None:
+        """Keep the result of the process."""
+        self.output = result
 
     def __on_finished(self) -> None:
         """Handle process completion."""

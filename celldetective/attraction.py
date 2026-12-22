@@ -62,7 +62,8 @@ Examples
 """
 
 import warnings
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from itertools import product
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -268,6 +269,14 @@ def _p_value(observed: float, null: np.ndarray, alternative: str) -> float:
     return float(min(1.0, 2 * min(greater, less)))
 
 
+def _reporting(items: Sequence, progress_callback: Optional[Callable[[int, int], None]]) -> Iterator:
+    """Yields the items, and reports each one to ``progress_callback`` (done, total) once processed."""
+    for i, item in enumerate(items):
+        yield item
+        if progress_callback is not None:
+            progress_callback(i + 1, len(items))
+
+
 def arrival_test(
     targets: pd.DataFrame,
     effectors: pd.DataFrame,
@@ -277,6 +286,7 @@ def arrival_test(
     time_bins: Optional[Union[int, Sequence[int]]] = None,
     alternative: str = "greater",
     seed: Optional[int] = 0,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> pd.DataFrame:
     """Do free effectors arrive on targets more often than blind ones would?
 
@@ -315,6 +325,8 @@ def arrival_test(
         "greater" tests attraction, "less" avoidance.
     seed : int, optional
         Random seed of the shifts.
+    progress_callback : callable, optional
+        Called with the number of shifted copies done and their total.
 
     Returns
     -------
@@ -346,8 +358,9 @@ def arrival_test(
     null = np.zeros((n_shifts, len(fields), n_windows, 2))
     for g, (_, field) in enumerate(fields):
         observed[g] = counts(field.steps())
-        for s in range(n_shifts):
-            null[s, g] = counts(field.steps(*field.shifted(rng)))
+    for g, s in _reporting(list(product(range(len(fields)), range(n_shifts))), progress_callback):
+        field = fields[g][1]
+        null[s, g] = counts(field.steps(*field.shifted(rng)))
 
     def row(obs, nul, label):
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -385,6 +398,7 @@ def approach_bias(
     n_shifts: int = 99,
     time_bins: Optional[Union[int, Sequence[int]]] = None,
     seed: Optional[int] = 0,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> pd.DataFrame:
     """How much free effectors head towards the nearest target, by distance.
 
@@ -422,6 +436,8 @@ def approach_bias(
         Time windows, as in :func:`arrival_test`.
     seed : int, optional
         Random seed of the shifts.
+    progress_callback : callable, optional
+        Called with the number of shifted copies done and their total.
 
     Returns
     -------
@@ -462,7 +478,7 @@ def approach_bias(
     n, mean, sem = binned([f.steps(border=border) for _, f in fields])
     if n_shifts:
         null = np.array([binned([f.steps(*f.shifted(rng), border=border) for _, f in fields])[1]
-                         for _ in range(n_shifts)])
+                         for _ in _reporting(range(n_shifts), progress_callback)])
         null_stats = _null_stats(null)
     frames = []
     for w in range(n_w):
@@ -492,6 +508,7 @@ def nearest_target_distances(
     n_shifts: int = 99,
     time_bins: Optional[Union[int, Sequence[int]]] = None,
     seed: Optional[int] = 0,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> pd.DataFrame:
     """Where the effectors are with respect to the targets: the fraction of
     effectors within each distance of their nearest target (the nearest
@@ -521,6 +538,8 @@ def nearest_target_distances(
         Time windows, as in :func:`arrival_test`.
     seed : int, optional
         Random seed of the shifts.
+    progress_callback : callable, optional
+        Called with the number of shifted copies done and their total.
 
     Returns
     -------
@@ -555,7 +574,7 @@ def nearest_target_distances(
     fraction, n = within(real)
     null = np.array([
         within(np.concatenate([f.nearest(f.shifted_positions(rng))[0] for _, f in fields]))[0]
-        for _ in range(n_shifts)
+        for _ in _reporting(range(n_shifts), progress_callback)
     ]) if n_shifts else None
     frames = []
     for w in range(n_w):
@@ -588,6 +607,7 @@ def pair_correlation(
     n_shifts: int = 99,
     time_bins: Optional[Union[int, Sequence[int]]] = None,
     seed: Optional[int] = 0,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> pd.DataFrame:
     """How many target-effector pairs lie at each distance, relative to
     blind effectors: a cross-type pair correlation g(r).
@@ -616,6 +636,8 @@ def pair_correlation(
         Time windows, as in :func:`arrival_test`.
     seed : int, optional
         Random seed of the shifts.
+    progress_callback : callable, optional
+        Called with the number of shifted copies done and their total.
 
     Returns
     -------
@@ -651,7 +673,7 @@ def pair_correlation(
         return out
 
     observed = counts([f.xy for _, f in fields])
-    null = np.array([counts([f.shifted_positions(rng) for _, f in fields]) for _ in range(n_shifts)])
+    null = np.array([counts([f.shifted_positions(rng) for _, f in fields]) for _ in _reporting(range(n_shifts), progress_callback)])
     frames = []
     for w in range(n_w):
         out = pd.DataFrame({**_window_columns(t_edges, w, time_bins), "distance": (edges[:-1] + edges[1:]) / 2,
@@ -678,6 +700,7 @@ def population_distance(
     n_directions: int = 32,
     time_bins: Optional[Union[int, Sequence[int]]] = None,
     seed: Optional[int] = 0,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> pd.DataFrame:
     """How far the effectors are, as a whole, from the targets, frame by
     frame: the sliced Wasserstein distance between the two point clouds,
@@ -704,6 +727,8 @@ def population_distance(
         by default one row per frame.
     seed : int, optional
         Random seed of the shifts.
+    progress_callback : callable, optional
+        Called with the number of shifted copies done and their total.
 
     Returns
     -------
@@ -749,7 +774,7 @@ def population_distance(
         out = pd.DataFrame({"frame": frames})
     out["distance"] = observed
     if n_shifts:
-        null = np.array([distances([f.shifted_positions(rng) for _, f in fields]) for _ in range(n_shifts)])
+        null = np.array([distances([f.shifted_positions(rng) for _, f in fields]) for _ in _reporting(range(n_shifts), progress_callback)])
         out = out.assign(**_null_columns(observed, null))
     return out
 
@@ -760,6 +785,7 @@ def per_condition(
     effectors: pd.DataFrame,
     condition: str,
     *args,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
     **kwargs,
 ) -> pd.DataFrame:
     """Run one of the tests of this module once per value of a condition.
@@ -783,6 +809,8 @@ def per_condition(
         The column to split by.
     *args, **kwargs
         The other arguments of ``test``.
+    progress_callback : callable, optional
+        Called with the work done and its total, over all the values.
 
     Returns
     -------
@@ -799,7 +827,12 @@ def per_condition(
     except TypeError:
         pass
     results = []
-    for value in values:
+    for i, value in enumerate(values):
+        if progress_callback is not None:
+            # The values follow each other, each a same share of the whole.
+            kwargs["progress_callback"] = lambda done, total, i=i: progress_callback(
+                i * total + done, len(values) * total
+            )
         mine_t, mine_e = targets[targets[condition] == value], effectors[effectors[condition] == value]
         if mine_t.empty or mine_e.empty:
             logger.warning(f"{condition} = {value}: no targets or no effectors, left out.")

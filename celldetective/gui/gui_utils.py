@@ -30,7 +30,7 @@ from celldetective.filters import *
 from os import sep
 import json
 import logging
-from typing import Optional, List, Tuple, Dict, Any, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import pandas as pd
 import numpy as np
 
@@ -1446,15 +1446,18 @@ class SelectedTables:
 
         return glob(self.exp_dir + os.sep.join(["W*", "*", "output", "tables", f"trajectories_{population}.csv"]))
 
+    def selection(self) -> dict:
+        """The arguments of `load_experiment_tables` for the selected wells and positions."""
+        return {
+            "experiment": self.exp_dir,
+            "well_option": self.control.well_list.getSelectedIndices(),
+            "position_option": self.control.position_list.getSelectedIndices(),
+        }
+
     def load(self, population: str) -> Optional[pd.DataFrame]:
         from celldetective.utils.data_loaders import load_experiment_tables
 
-        return load_experiment_tables(
-            self.exp_dir,
-            population=population,
-            well_option=self.control.well_list.getSelectedIndices(),
-            position_option=self.control.position_list.getSelectedIndices(),
-        )
+        return load_experiment_tables(population=population, **self.selection())
 
 
 class ResultWindows:
@@ -1467,6 +1470,27 @@ class ResultWindows:
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.windows = []
+
+    def run_analysis(self, analysis: Callable, title: str, **options) -> Any:
+        """
+        Run an analysis of `celldetective.processes.analyses` in its own
+        process, behind a progress window with a cancel button: the interface
+        stays responsive. Returns its result, None if it was cancelled or if
+        it failed (the progress window then says why).
+        """
+        from celldetective.gui.workers import GenericProgressWindow
+        from celldetective.processes.analyses import AnalysisProcess
+
+        self.job = GenericProgressWindow(
+            AnalysisProcess,
+            parent_window=self,
+            title=title,
+            process_args={"analysis": analysis, "options": options},
+        )
+        self.job.exec_()
+        # The finished window must not hold on to the tables.
+        output, self.job.output = self.job.output, None
+        return output
 
     def _keep(self, window) -> None:
         self.windows.append(window)

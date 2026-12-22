@@ -158,6 +158,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is not positive gives NaN.
 
 ### Changed
+- The hazard model and spatial relations windows compute in their own process,
+  behind a progress window with a "Cancel" button, instead of freezing the
+  interface for the whole analysis. An analysis that fails no longer stops the
+  ones after it.
 - Contact and circle neighborhoods, their counts and the local background
   correction take a fraction of the time on fields with many cells.
 - A list of preprocessing corrections runs in one progress window, as the process

@@ -15,6 +15,7 @@ import pytest
 from celldetective.relative_measurements import measure_pair_signals_at_position
 from celldetective.utils.synthetic_interactions import simulate_interactions
 from tests import test_interactions as ti
+from tests.gui.test_analysis_process import run_inline
 
 NB = "neighborhood_(targets-effectors)_contact_0_px"
 SHAPE = (320, 320)
@@ -63,6 +64,8 @@ def window(qtbot, experiment):
     w = ConfigHazard(SimpleNamespace(exp_dir=exp_dir, parent_window=control))
     qtbot.addWidget(w)
     shown = {"tables": [], "figures": []}
+    # In this process, but through pickles as the real one: its start is slow.
+    w.run_analysis = run_inline
     w.show_table = lambda df, title: shown["tables"].append((title, df))
     w.show_figure = lambda fig, title: shown["figures"].append((title, fig))
     return w, shown
@@ -196,6 +199,8 @@ def dose_window(qtbot, dose_experiment):
     w = ConfigHazard(SimpleNamespace(exp_dir=dose_experiment, parent_window=control))
     qtbot.addWidget(w)
     shown = {"tables": [], "figures": []}
+    # In this process, but through pickles as the real one: its start is slow.
+    w.run_analysis = run_inline
     w.show_table = lambda df, title: shown["tables"].append((title, df))
     w.show_figure = lambda fig, title: shown["figures"].append((title, fig))
     return w, shown
