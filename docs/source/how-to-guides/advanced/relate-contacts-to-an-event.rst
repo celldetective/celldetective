@@ -272,9 +272,12 @@ per**) and level: the ``cells``, ``intervals`` (frames) and ``events``, the
 probability of the event in excess of the first level (the ``baseline``,
 e.g. out of contact). With the baseline acting alone at every level, it is
 ``1 - (1 - rate) / (1 - baseline rate)``: the probability that a frame of
-contact kills, the deaths from other causes set aside. Its 95% interval comes
-from resampling the cells with all their frames. The figure plots the rates
-above the excess, one column per covariate.
+contact kills, the deaths from other causes set aside. Its 95% interval
+combines those of the two rates, so that a level where no event was seen, which
+is common with few cells, keeps the uncertainty of its rate. An interval that
+holds 0 tells no difference from the baseline. The cells are taken as
+independent: compare replicates to see the variation between wells. The figure
+plots the rates above the excess, one column per covariate.
 
 In Python, ``celldetective.hazard.event_rates`` takes any long table and
 covariate, with the bins and the baseline of your choice.

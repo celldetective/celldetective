@@ -476,7 +476,7 @@ def test_event_rates_by_level():
     table = pd.DataFrame(rows, columns=["cell", "n_neighbors", "event"]).assign(
         in_contact=lambda d: (d["n_neighbors"] > 0).astype(int), well=["w1"] * 6 + ["w2"] * 8
     )
-    rates = event_rates(table, ["in_contact", "n_neighbors"], n_boot=50).set_index(["covariate", "bin"])
+    rates = event_rates(table, ["in_contact", "n_neighbors"]).set_index(["covariate", "bin"])
     assert rates.loc[("in_contact", "0"), ["intervals", "events", "cells"]].tolist() == [10, 1, 2]
     assert rates.loc[("in_contact", "1"), ["intervals", "events", "cells"]].tolist() == [4, 1, 2]
     assert np.isclose(rates.loc[("in_contact", "1"), "excess"], 1 - (1 - 0.25) / (1 - 0.1))
@@ -486,12 +486,13 @@ def test_event_rates_by_level():
     assert 0 < low < 0.25 < high < 1
 
     # Another baseline, bins by edges, and per condition.
-    rates = event_rates(table, "n_neighbors", bins=[0, 1, np.inf], baseline=2, n_boot=0)
+    rates = event_rates(table, "n_neighbors", bins=[0, 1, np.inf], baseline=2)
     assert list(rates["bin"]) == ["[0, 1)", "[1, inf)"] and rates["baseline"].tolist() == [False, True]
-    assert rates["excess_ci_lower"].isna().all()
+    assert rates.loc[1, ["excess", "excess_ci_lower", "excess_ci_upper"]].tolist() == [0, 0, 0]
+    assert rates.loc[0, "excess_ci_lower"] < rates.loc[0, "excess"] < rates.loc[0, "excess_ci_upper"]
     # Too many values for one bin each: classes of equal counts.
-    assert len(event_rates(table.assign(x=np.arange(14.0)), "x", max_levels=4, n_boot=0)) == 4
-    split = event_rates(table, "in_contact", split_by="well", n_boot=0)
+    assert len(event_rates(table.assign(x=np.arange(14.0)), "x", max_levels=4)) == 4
+    split = event_rates(table, "in_contact", split_by="well")
     assert set(split["condition"]) == {"well = w1", "well = w2"}
     with pytest.raises(KeyError):
         event_rates(table, "missing")
@@ -502,21 +503,21 @@ def test_event_rates_by_level():
 def test_event_rates_out_of_the_bins():
     long = pd.DataFrame({"cell": list("aabb"), "event": [0, 1, 0, 0], "c": [1.0, 1.0, 20.0, 20.0], "s": [0, 0, 1, 1]})
     with pytest.raises(ValueError):
-        event_rates(long, "c", bins=[100, 200], n_boot=0)
+        event_rates(long, "c", bins=[100, 200])
     # A condition without any interval in the bins is left out.
-    rates = event_rates(long, "c", bins=[10, 30], split_by="s", n_boot=0)
+    rates = event_rates(long, "c", bins=[10, 30], split_by="s")
     assert list(rates["condition"]) == ["s = 1"]
 
 
 def test_event_rates_tell_close_values_apart():
     values = 1234567.0 + np.arange(40) / 50
     long = pd.DataFrame({"cell": np.arange(40).astype(str), "event": [0, 1] * 20, "c": values})
-    assert event_rates(long, "c", bins=4, n_boot=0)["intervals"].sum() == 40
-    levels = event_rates(long.head(4), "c", n_boot=0, baseline=values[2])
+    assert event_rates(long, "c", bins=4)["intervals"].sum() == 40
+    levels = event_rates(long.head(4), "c", baseline=values[2])
     assert levels["bin"].nunique() == 4
     assert levels.loc[levels["baseline"], "value"].item() == values[2]
     with pytest.raises(ValueError, match="in no bin"):
-        event_rates(long.head(4), "c", n_boot=0, baseline=0.0)
+        event_rates(long.head(4), "c", baseline=0.0)
 
 
 def test_event_rates_recover_the_kill_probability(causal, null):
@@ -527,3 +528,39 @@ def test_event_rates_recover_the_kill_probability(causal, null):
             assert contact["excess_ci_lower"] < 0.08 < contact["excess_ci_upper"]
         else:
             assert contact["excess_ci_lower"] < 0 < contact["excess_ci_upper"]
+
+
+def level_table(*levels):
+    """A long table from (intervals, events) at the levels 0, 1..., one cell per interval."""
+    level = np.repeat(np.arange(len(levels)), [n for n, _ in levels])
+    event = np.concatenate([np.arange(n) < k for n, k in levels]).astype(int)
+    return pd.DataFrame({"cell": np.arange(len(level)).astype(str), "level": level, "event": event})
+
+
+def test_a_level_without_any_event_is_not_below_the_baseline():
+    # Two events were expected in 200 intervals at the rate of the baseline.
+    rates = event_rates(level_table((500, 5), (200, 0)), "level").set_index("bin")
+    assert rates.loc["1", "excess"] < 0 < rates.loc["1", "excess_ci_upper"]
+    # With enough intervals, their absence does tell a lower rate.
+    rates = event_rates(level_table((5000, 50), (5000, 0)), "level").set_index("bin")
+    assert rates.loc["1", "excess_ci_upper"] < 0
+    # Neither a baseline without events nor one with nothing else has a wrong bound.
+    rates = event_rates(level_table((200, 0), (200, 20)), "level").set_index("bin")
+    assert 0 < rates.loc["1", "excess_ci_lower"] < 0.1 < rates.loc["1", "excess_ci_upper"]
+    rates = event_rates(level_table((3, 3), (3, 1)), "level").set_index("bin")
+    assert np.isnan(rates.loc["1", "excess_ci_lower"])
+
+
+@pytest.mark.parametrize("excess", [0.0, 0.08])
+def test_the_interval_of_the_excess_holds_the_truth(excess):
+    """In about 95% of the samples, few events included."""
+    rng = np.random.default_rng(0)
+    baseline, trials, held, below = 0.01, 400, 0, 0
+    rate = 1 - (1 - baseline) * (1 - excess)
+    for _ in range(trials):
+        table = level_table((450, rng.binomial(450, baseline)), (180, rng.binomial(180, rate)))
+        level = event_rates(table, "level").iloc[1]
+        held += level["excess_ci_lower"] <= excess <= level["excess_ci_upper"]
+        below += level["excess_ci_upper"] < 0
+    assert held / trials > 0.92
+    assert below / trials < 0.04

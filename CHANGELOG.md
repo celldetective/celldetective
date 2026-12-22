@@ -49,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of neighbors, by age of the contact, by class of a measurement), absolute
   and without a model, with the probability of the event in excess of the
   first level, e.g. the probability that a frame of contact kills, the other
-  deaths set aside, its interval from resampling the cells
+  deaths set aside, its interval combined from those of the two rates
   (`event_rates`). The counts of any neighborhood can be covariates, e.g. the
   dead targets around a target from a target-target neighborhood split by
   status.

@@ -272,7 +272,33 @@ def _apply_bins(values: pd.Series, edges: Optional[np.ndarray]) -> Tuple[pd.Seri
     return cut.cat.rename_categories(labels).astype(object), labels
 
 
-def _covariate_rates(table, covariate, bins, baseline, max_levels, n_boot, rng) -> Optional[pd.DataFrame]:
+def _excess_interval(lower: np.ndarray, upper: np.ndarray, rate: np.ndarray, base: int) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    The 95% interval of the excess ``1 - (1 - rate) / (1 - baseline rate)`` of
+    each level, from the intervals of the rates (``lower``, ``upper``), by the
+    method of variance estimates recovery for a ratio (Donner and Zou, 2012).
+
+    Resampling the cells instead gives a level without any event no uncertainty at
+    all, and it would look below the baseline whenever a few events are missing.
+    NaN for an empty level, 0 for the baseline itself, and no lower bound when
+    the rate of the baseline can be 1.
+    """
+    stays, low, high = 1 - rate, 1 - upper, 1 - lower
+    ref, ref_low, ref_high = stays[base], low[base], high[base]
+    product = stays * ref
+    with np.errstate(invalid="ignore", divide="ignore"):
+        smallest = (product - np.sqrt(product**2 - low * ref_high * (2 * stays - low) * (2 * ref - ref_high))) / (
+            ref_high * (2 * ref - ref_high))
+        largest = (product + np.sqrt(product**2 - high * ref_low * (2 * stays - high) * (2 * ref - ref_low))) / (
+            ref_low * (2 * ref - ref_low))
+    excess_lower, excess_upper = 1 - largest, 1 - smallest
+    excess_lower[~np.isfinite(excess_lower)] = np.nan
+    excess_upper[~np.isfinite(excess_upper)] = np.nan
+    excess_lower[base] = excess_upper[base] = 0.0
+    return excess_lower, excess_upper
+
+
+def _covariate_rates(table, covariate, bins, baseline, max_levels) -> Optional[pd.DataFrame]:
     """The rows of :func:`event_rates` for one covariate in one table; None without a value of it in the bins."""
     table = table.dropna(subset=[covariate])
     if table.empty:
@@ -285,15 +311,9 @@ def _covariate_rates(table, covariate, bins, baseline, max_levels, n_boot, rng) 
     if table.empty:
         return None
     b = pd.Categorical(binned, categories=labels).codes
-    c, cells = pd.factorize(table["cell"])
-    event = table["event"].to_numpy(dtype=float)
-    # The intervals and events of each cell in each bin, for the resampling.
-    shape = (len(cells), len(labels))
-    n = np.zeros(shape)
-    k = np.zeros(shape)
-    np.add.at(n, (c, b), 1)
-    np.add.at(k, (c, b), event)
-    intervals, events = n.sum(axis=0), k.sum(axis=0)
+    intervals = np.bincount(b, minlength=len(labels)).astype(float)
+    events = np.bincount(b, weights=table["event"].to_numpy(dtype=float), minlength=len(labels))
+    cells = table["cell"].groupby(b).nunique().reindex(range(len(labels)), fill_value=0)
     with np.errstate(invalid="ignore", divide="ignore"):
         rate = events / intervals
     lower, upper = wilson_interval(events, intervals)
@@ -311,31 +331,24 @@ def _covariate_rates(table, covariate, bins, baseline, max_levels, n_boot, rng) 
             raise ValueError(f"The baseline {baseline} is in no bin of {covariate}.")
         base = labels.index(label)
 
-    def excess(rates):
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return 1 - (1 - rates) / (1 - rates[..., base : base + 1])
-
-    bounds = np.full((2, len(labels)), np.nan)
-    if n_boot > 0:
-        draws = rng.multinomial(len(cells), np.full(len(cells), 1 / len(cells)), size=n_boot)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            boot = excess((draws @ k) / (draws @ n))
-        bounds = np.nanpercentile(boot, [2.5, 97.5], axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        excess = 1 - (1 - rate) / (1 - rate[base])
+    excess_lower, excess_upper = _excess_interval(lower, upper, rate, base)
     value = pd.Series(table[covariate].to_numpy(dtype=float)).groupby(b).mean()
     return pd.DataFrame({
         "covariate": covariate,
         "bin": labels,
         "value": value.reindex(range(len(labels))).to_numpy(),
-        "cells": (n > 0).sum(axis=0),
+        "cells": cells.to_numpy(),
         "intervals": intervals.astype(int),
         "events": events.astype(int),
         "rate": rate,
         "ci_lower": lower,
         "ci_upper": upper,
         "baseline": np.arange(len(labels)) == base,
-        "excess": excess(rate),
-        "excess_ci_lower": bounds[0],
-        "excess_ci_upper": bounds[1],
+        "excess": excess,
+        "excess_ci_lower": excess_lower,
+        "excess_ci_upper": excess_upper,
     })
 
 
@@ -346,8 +359,6 @@ def event_rates(
     baseline=None,
     split_by: Optional[str] = None,
     max_levels: int = 12,
-    n_boot: int = 200,
-    seed: int = 0,
 ) -> pd.DataFrame:
     """
     The event rate per interval of a long table against the level of a
@@ -388,12 +399,6 @@ def event_rates(
         rates are computed for each of its values.
     max_levels : int, optional
         See ``bins``.
-    n_boot : int, optional
-        Resamples of the cells for the 95% intervals of the excess; 0 for
-        none. The intervals of a cell are not independent observations of
-        a level, so the cells are resampled with all their intervals.
-    seed : int, optional
-        Seed of the resampling.
 
     Returns
     -------
@@ -402,20 +407,24 @@ def event_rates(
         ``bin``, ``value`` (the mean of the covariate in the bin),
         ``cells``, ``intervals``, ``events``, ``rate`` with its Wilson 95%
         interval (``ci_lower``, ``ci_upper``), ``baseline`` (whether the
-        bin is the baseline), ``excess`` with its interval
-        (``excess_ci_lower``, ``excess_ci_upper``, NaN without
-        resampling).
+        bin is the baseline), ``excess`` with its 95% interval
+        (``excess_ci_lower``, ``excess_ci_upper``), combined from those of
+        the rate and of the baseline rate.
+
+    Notes
+    -----
+    The intervals take the cells as independent: they do not hold the
+    variation between wells or experiments.
     """
     covariates = [covariates] if isinstance(covariates, str) else list(covariates)
     for col in ["cell", "event", *covariates, *([split_by] if split_by else [])]:
         if col not in long_table.columns:
             raise KeyError(f"Column {col} not found in the long table.")
     groups = _condition_groups(long_table, split_by)
-    rng = np.random.default_rng(seed)
     results = []
     for covariate in covariates:
         for condition, table in groups:
-            result = _covariate_rates(table, covariate, bins, baseline, max_levels, n_boot, rng)
+            result = _covariate_rates(table, covariate, bins, baseline, max_levels)
             if result is None:
                 continue
             if split_by is not None:
