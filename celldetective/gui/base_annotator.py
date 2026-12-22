@@ -23,7 +23,7 @@ from celldetective.gui.base.components import (
     CelldetectiveMainWindow,
 )
 from celldetective.gui.gui_utils import ExportPlotBtn
-from celldetective.utils.event_status import color_events
+from celldetective.utils.event_status import color_events, event_columns
 from celldetective.gui.annotator_common import (
     AnnotatorMixin,
     NON_SIGNAL_COLUMNS,
@@ -32,7 +32,6 @@ from celldetective.gui.annotator_common import (
     confirm,
     default_dataset_name,
     event_class_columns,
-    event_columns,
     experiment_columns,
     fit_feature_scaler,
     icon_button,
@@ -47,6 +46,9 @@ logger = get_logger(__name__)
 
 
 class BaseAnnotator(AnnotatorMixin, CelldetectiveMainWindow):
+
+    # What to do when the population table is missing (see _table_missing).
+    missing_table_hint = "Track the {mode} first."
 
     def __init__(
         self, parent_window: Optional[QMainWindow] = None, read_config: bool = True
@@ -333,13 +335,27 @@ class BaseAnnotator(AnnotatorMixin, CelldetectiveMainWindow):
             self.proceed = False
             self.close()
 
+    def _table_missing(self) -> bool:
+        """
+        Whether the population table is missing, in which case the user is told
+        and the window closes.
+        """
+
+        if os.path.exists(self.trajectories_path):
+            return False
+        warn(
+            f"No table of {self.mode} in this position "
+            f"({os.path.basename(self.trajectories_path)}). "
+            + self.missing_table_hint.format(mode=self.mode)
+        )
+        self.proceed = False
+        self.close()
+        return True
+
     def locate_tracks(self):
         """Locate the trajectories file."""
 
-        if not os.path.exists(self.trajectories_path):
-            warn("The trajectories cannot be detected.")
-            self.proceed = False
-            self.close()
+        if self._table_missing():
             return
 
         # Reset the per-position record of manual modifications
@@ -411,6 +427,7 @@ class BaseAnnotator(AnnotatorMixin, CelldetectiveMainWindow):
             columns=[class_to_delete, *event_columns(class_to_delete)],
             errors="ignore",
         )
+        self.mark_table_changed()
         self.class_choice_cb.removeItem(self.class_choice_cb.findText(class_to_delete))
 
     def normalize_features(self):
@@ -437,11 +454,22 @@ class BaseAnnotator(AnnotatorMixin, CelldetectiveMainWindow):
         if self.normalized_signals:
             self.normalize_features_btn.click()
 
+        from celldetective.utils.experiment import get_temporal_calibration
+
+        # Recorded so that a model trained on this set knows its frame rate.
+        try:
+            frame_to_min = get_temporal_calibration(self.exp_dir)
+        except Exception as e:
+            logger.warning(f"The frame interval of the experiment could not be read: {e}")
+            frame_to_min = None
+
         training_set = []
         for _, track in self.df_tracks.groupby("TRACK_ID"):
             signals = {c: track[c].to_numpy() for c in track.columns}
             signals["time_of_interest"] = track[self.time_name].to_numpy()[0]
             signals["class"] = track[self.class_name].to_numpy()[0]
+            if frame_to_min is not None:
+                signals["frame_to_min"] = frame_to_min
             training_set.append(signals)
 
         save_dataset(self, training_set, self.exp_dir + default_dataset_name(self.pos))

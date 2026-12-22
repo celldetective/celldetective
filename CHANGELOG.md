@@ -24,6 +24,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   made it underestimate the drift of faint structures. The shifts of existing workflows
   can change slightly: set **Flatten** to `0` for the previous estimate. It adds to
   the time per frame, about 0.75 s at 2048 px without downscaling.
+- A cell entering the field of view from the side has no first detection time
+  (-1, still class 2). `status_firstdetection` says from which frame it is
+  present. It is also left out of survival from the start of the movie, as it
+  already was from its first detection.
+- The measurement annotator no longer rebuilds a missing first detection without
+  the image shape, which made cells entering from the side look observed. It
+  only fills the status.
+- The new event dialog of the annotators no longer offers to prefill "event",
+  which wrote the same invented time (0.1) on every cell.
+- Events found from conditions (*Classify data*, `classify_tracks_from_query`):
+  - the `status_` column is the step built from the class and time, as for
+    events found by a model, for every event type. The per-frame result of the
+    condition is kept in `inst_status_` (transient events already did this);
+  - a cell positive from its first observed frame is class 2 with no event
+    time (-1) and an empty status, unless its arrival was observed: it is then an event with the time of
+    its first detection. Frames before the first detection (extrapolated rows)
+    are no longer read as negative;
+  - a poor fit no longer leaves the cell class 2 and positive throughout: the
+    median check makes it class 1, or class 2 with no event time and no status;
+  - the default R² threshold of the GUI is 0.5, as in the library (it was
+    0.75).
+- Event detection with a model, for cells and pairs, and the event and pair
+  annotators apply the same rule as events found from conditions: an event at
+  or before the first frame where the cell (or pair) is observed is class 2,
+  with no event time. The annotators warn when they apply it to a
+  correction.
+- A signal detection model records the frame interval of its training sets,
+  which the event annotator now writes into the sets it exports. Detecting
+  events in an experiment with another frame interval logs a warning, and so
+  does reading a model input from a column that only contains its name.
+  Models trained before are not checked.
+- Survival counts an event at time 0, and a survival time of 0, instead of
+  leaving them out; it logs how many cells it leaves out, by class.
+- A cell first seen at frame 1 has a first-detection time of 0, the last frame
+  without it, as for any later appearance (it was set to 0.01).
+- Pair event detection runs in its own process with a progress window, like
+  single-cell event detection, instead of freezing the window.
 - The initial contrast of the image viewers, the signal and pair annotators and
   napari leaves out a border of 5% of the frame on each side, where
   registration leaves zeros that dragged the lower bound (and the slider range)
@@ -38,6 +75,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profile, so a fix in one window now reaches the others. Along the way:
   - the event annotator lists numeric signals only;
   - in an untracked phenotype table, a cell is selected by its ID and frame.
+- napari correction viewers:
+  - closing a viewer with edits that were neither saved nor exported asks
+    first, in the segmentation viewer, the track viewer and the annotation
+    corrector. It asks instead of napari's own close confirmation, so there is
+    one question, whether the window is closed from its frame or from the
+    *File* menu; `viewer.close()` called from code closes without asking;
+  - a failure of the save and export buttons of these viewers is shown in a
+    message box, instead of only in the log;
+  - the event, interaction and phenotype annotators ask before closing with
+    annotations, or a class added or deleted, that were not saved;
+  - *Save the modified labels* writes only the frames edited since the last
+    save, by hand or from the panels, instead of rewriting and renumbering every
+    frame; the other frames keep the mask numbers the tables refer to. On a
+    position that already has tracks, it says which frames it will write and
+    saves only if accepted;
+  - exporting an annotation counts as saving that frame only: closing still
+    asks when other frames hold edits, and the next *Save the modified labels*
+    still writes the exported frame. An edit undone or redone after a save
+    counts as an edit;
+  - the annotation export reads regions as the *Threshold* tab does:
+    rectangles, polygons and ellipses in any shapes layer (the *ROIs* layer
+    included), carried on from earlier frames or drawn in 2D for every frame,
+    each exported as its bounding box. It used to read only rectangles drawn
+    on the current frame in a layer named `Shapes`;
+  - exporting corrected tracks says which event columns were computed before
+    the correction, and how many detections in the saved table were added
+    without measurements (a detection added, then removed, is not counted);
+  - track corrections can be undone, one at a time back to the last export,
+    with the new *Undo the last correction* button or Ctrl+Z;
+  - *Save the modified labels* keeps the number of every cell on the frames it
+    writes: only the pieces split off a merged label get new numbers, and a
+    removed cell leaves a gap. `auto_correct_masks` takes `keep_labels=True`
+    for this. Exported annotations are still renumbered from 1;
+  - an annotation crop smaller than 256 pixels is padded to exactly 256 (an
+    odd shortfall gave 257).
+  - the double-click question says what the click will do, including the two
+    cases that are not a propagation: label 0 removes the cell from that frame
+    on, and the cell's own track is split there;
+  - only one segmentation or track viewer can be open at a time: asking for
+    another, on the same position or not, says which one is open and brings it
+    to the front. Two viewers on a position could save over each other's
+    corrections. The annotation corrector is not concerned.
+- Image loading: a movie with both Z and time keeps its time points; each is
+  the maximum intensity projection of its slices (they were flattened into one
+  long time axis), with a warning. In a file with neither time nor Z, the
+  channels are read as frames when their number differs from the channels of
+  the experiment (the frames of a movie saved by tifffile without axes are
+  labelled channels), and kept as channels when it matches, however many (more
+  than 5 were always taken for time). Outside an experiment, the old rule
+  applies.
+- `tifffile` (>= 2024.8.30) and `dask` (>= 2024.8.0) are declared as
+  dependencies. They decide how every movie is read and were only installed
+  through other packages, at any version.
+- `load_frames` applies its `dtype` argument, which was accepted and ignored.
+  It now defaults to `None`, which keeps the type on disk, as before.
 
 ### Fixed
 - Local background correction at measurement time: a cell enclosed by others, with no
@@ -87,6 +179,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     only once the stack is written.
 - `get_position_movie_path` picks the same movie on every file system when several
   match the prefix: the first one by name.
+- Image loading: segmentation, measurements, tracking and the Qt viewers read
+  each frame and channel where the file stores it, as napari does. This fixes
+  movies stored channel by channel (Bio-Formats `DimensionOrder` `XYZTC`), Z
+  with time, RGB time-lapses (X and colours were swapped), multi-file OME-TIFF
+  sets (only the first file was read) and plain TIFFs with more pages than
+  pixels on a side (read as one frame).
+- Movies named `.tiff` or `.ome.tiff` are found. When several movies match the
+  prefix, the first in natural order is used everywhere, with a warning (the
+  file system chose, and the loops and the viewer could disagree).
+- Opening a compressed movie, or any OME-TIFF written by Bio-Formats, in napari
+  reads it frame by frame instead of loading it whole into memory.
+- A warning names what is not read: the other positions of a multi-position
+  file and the missing files of a multi-file set (read as zeros).
+- Segmentation stops with a clear error when a frame cannot be read, instead of
+  an `AttributeError`.
+- A TIFF whose OME metadata cannot be parsed is read page by page, as frames,
+  with a warning, instead of failing to open.
+- A plain TIFF written by tifffile with padding axes of size 1 (e.g.
+  `(1, 1, 834, Y, X, 1)`) is read as 834 frames instead of its first plane.
+- Micro-Manager NDTiff movies (single and multi-file, Magellan tiles, aborted
+  acquisitions) read the same pixels in the loops and in napari as in the
+  viewer: their planes are not stored in file order, and planes never
+  acquired are read as zeros, with a warning.
+- Opening a movie in the viewer when the experiment declares more channels
+  than the movie has shows a message giving both counts, instead of an
+  uncaught `TypeError`.
 - Event annotator: creating a new event class crashed (`AttributeError`).
 - Annotators (event, interaction, phenotype):
   - submitting a cell whose class the options do not show (NaN) marked it for
@@ -121,11 +239,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - viewers opened on a position without label images failed while being
     built (the spot detection viewer with an `IndexError`). They now close
     cleanly.
-- A cell of class 2 (the event happened before the acquisition) has a status
-  of 1 from its first frame. Signal detection wrote a status of 2, and the
-  event annotator wrote 0 when it rebuilt the status column. Tables already
-  classified keep their status until the events are detected or annotated
-  again.
+- The status of a class 2 cell ("else": no usable event time) is now the same
+  wherever it is written: empty (NaN), since the cell may have changed before
+  it was observed or have an unusable track. This includes a positive unique
+  state, which has no onset: its per-frame result stays in `inst_status_`. Signal
+  detection wrote a status of 2, and the event annotator wrote 0
+  when it rebuilt the status column. Tables already classified keep their
+  status until the events are detected or annotated again.
+- An event at frame 0 kept a status of 0 throughout and was left out of
+  survival without notice. A transition at or before a cell's first observed
+  frame is now class 2 in events found from conditions, and an event annotated
+  at or before the first observed frame of its track is class 2 in training
+  sets.
+- Transient events found from conditions missed a pulse still on at the last
+  frame, and a cell positive throughout, and made them class 1 (no event).
+- Pair event detection did not write the status column of the pairs, and
+  failed on the pair table: interpolating its missing values kept the pair
+  keys as both index levels and columns.
+- `estimate_time` fitted a step to tracks with status 0 throughout, and made
+  them events near the last frame. They are now left unchanged.
+- `analyze_signals` with `plot_outcome=True` failed on a model with an empty
+  channel, before writing the table.
+- Training sets exported from the pair event annotator now record the frame
+  interval, as those of the single-cell annotator do.
+- Signal detection from the process panel gave a track removed by cleaning a
+  false event at frame 0, and could not run a model with an empty channel. It
+  now shares one implementation with `analyze_signals`: such a track gets no
+  class.
 - Shifting event times in the interactive signal viewer rebuilt the status
   from the time alone, so a cell without an event (time -1) got a status of 1
   throughout. The status now follows the class as everywhere else.
@@ -140,6 +280,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   neighborhood could not be found again by the pair tables, plots and
   annotators. Tables already computed with a 2 px distance keep the wrong names
   until the neighborhood is computed again.
+
+- Survival from a reference event counted cells whose reference was not
+  observed but kept a time, such as a cell entering the field of view from the
+  side. They are now left out of it; their own event time is kept.
+- A cell that appeared inside the field of view already past the condition, on
+  its first frame, could be left out of survival from its arrival. It is now an
+  event at its arrival, a change faster than the time resolution, with a survival
+  time of 0.
+- napari track viewer: a mask missing from the trajectory table was drawn with
+  the highest existing track ID, so it looked like part of that track and a
+  double-click on it moved that track's later masks. Untracked masks now get IDs
+  past every track in the table (`relabel_segmentation`).
+- napari track viewer: a double-click read the pixel next to the one clicked
+  about half the time, so near the edge of a mask it did nothing or picked the
+  neighbouring cell.
+- Annotation export from napari:
+  - a rectangle crossing the top or left edge of the frame exported an empty
+    or wrong crop, padded with zeros. Rectangles are clipped to the frame, and
+    one entirely outside it is skipped with a warning;
+  - a `Shapes` layer holding a polygon as well as rectangles failed to export.
+- *Plugins > Correct a segmentation annotation*: an image that cannot be opened
+  is reported in a message box instead of only in the console.
+
+- A movie whose dimensions tifffile cannot read no longer makes the stack
+  viewers and the measurement settings fail with a `TypeError`, and the batch
+  steps no longer use the frame count of the experiment for it: its pages are
+  counted as frames of the experiment's channels, as they are read, with a
+  warning. A file that cannot be opened is reported in a message box.
+- *Supported file formats* (reference): describes how Z-stacks over time, the
+  channel axis, RGB, Micro-Manager and multi-file sets are read, and the
+  warnings; it no longer says Micro-Manager stacks are deinterlaced, nor that
+  Bio-Formats exports read faster.
+- Segmentation with several threshold pipelines merges their masks without
+  StarDist. On an install without it, only the mask of the first pipeline was
+  kept, with a warning in the console. The objects are paired as StarDist
+  paired them, so masks merged with StarDist are unchanged.
+
+### Removed
+- `celldetective.utils.experiment`: `relabel_segmentation`,
+  `relabel_segmentation_lazy`, `auto_correct_masks`, `load_tracking_data`,
+  `get_position_table`, `tracks_to_btrack`, `tracks_to_napari`,
+  `view_tracks_in_napari`, `control_tracking_table` and `_view_on_napari`,
+  unused copies of the functions in `celldetective.utils.mask_cleaning`,
+  `celldetective.utils.data_loaders`, `celldetective.utils.data_cleaning` and
+  `celldetective.napari.utils`; import them from there.
+  The `relabel_segmentation` copy still gave an untracked mask an existing track
+  ID.
+- `celldetective.measure.write_first_detection_class`, an unused copy of
+  `celldetective.tracking.write_first_detection_class` with another convention.
 
 ## [1.6.5] - 2026-10-05
 
