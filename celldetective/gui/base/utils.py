@@ -329,6 +329,28 @@ def _sip_modules() -> tuple:
     return _SIP_MODULES
 
 
+def disconnect_slots(signal) -> None:
+    """
+    Disconnect every slot of one signal, if there is any.
+
+    To be used rather than ``widget.disconnect()``, which cuts the connections of
+    all the signals of the widget, those Qt makes for itself included. One of them
+    tells the accessibility of Windows that the widget is destroyed: without it, Qt
+    keeps a pointer to the freed widget, and the software crashes later, at any
+    change that Windows is told about.
+
+    Parameters
+    ----------
+    signal : pyqtBoundSignal
+        The signal, e.g. ``combo.currentIndexChanged``.
+    """
+
+    try:
+        signal.disconnect()
+    except TypeError:
+        pass  # No connection to remove.
+
+
 def is_alive(obj) -> bool:
     """
     Whether a Qt object's underlying C++ object is still there.

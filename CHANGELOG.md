@@ -291,6 +291,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It now defaults to `None`, which keeps the type on disk, as before.
 
 ### Fixed
+- Windows: the software could crash without a message after the threshold segmentation
+  window, the measurement or pair annotators, or the measurement settings were closed. Qt
+  kept a pointer to some of their freed widgets, which Windows then read for its
+  accessibility tools.
 - `shift_tracks` gave some cells the shift of another position when the tables
   of several positions were stacked without resetting their index, which broke
   their tracks.

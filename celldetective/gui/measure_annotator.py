@@ -35,6 +35,7 @@ from celldetective.gui.base_annotator import BaseAnnotator
 from celldetective.gui.viewers.contour_viewer import CellEdgeVisualizer
 from celldetective.gui.base.components import CelldetectiveWidget
 from celldetective.gui.base.figure_canvas import FigureCanvas
+from celldetective.gui.base.utils import disconnect_slots
 from celldetective.gui.gui_utils import color_from_state, ExportPlotBtn
 from celldetective.utils.image_loaders import locate_labels
 from celldetective.utils.data_cleaning import extract_identity_col
@@ -304,12 +305,12 @@ class MeasureAnnotator(BaseAnnotator):
         self.add_class_btn.setToolTip("Add a new characteristic group")
         self.del_class_btn.setToolTip("Delete a characteristic group")
 
-        self.export_btn.disconnect()
+        disconnect_slots(self.export_btn.clicked)
         self.export_btn.clicked.connect(self.export_measurements)
 
     def update_class_cb(self) -> None:
         """Update class combo box."""
-        self.class_choice_cb.disconnect()
+        disconnect_slots(self.class_choice_cb.currentIndexChanged)
         self.class_choice_cb.clear()
         self.class_cols = self.group_columns(self.df_tracks.columns)
         self.class_choice_cb.addItems(self.class_cols)
