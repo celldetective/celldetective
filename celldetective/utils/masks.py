@@ -140,6 +140,40 @@ def contour_of_instance_segmentation(
     return voronoi_map * mask
 
 
+def distance_to_edge(
+    mask: np.ndarray, cut_sides: Tuple = ((False, False), (False, False))
+) -> np.ndarray:
+    """
+    Distance of each pixel of a cell to its edge, from its mask cropped to its bounding box.
+
+    The box stops at the cell: the sides of the cell that touch it are edges too, although no
+    pixel of the crop lies outside the cell there. A side cut by the border of the image is not
+    an edge, as the cell goes on beyond it.
+
+    Parameters
+    ----------
+    mask : ndarray
+        Binary mask of the cell, cropped or not.
+    cut_sides : tuple, optional
+        ``((top, bottom), (left, right))``, True for the sides of the crop on the border of the
+        image. Defaults to none.
+
+    Returns
+    -------
+    ndarray
+        The distances, 1 for the pixels at the edge and 0 outside the cell. Infinite if no edge
+        of the cell is visible.
+    """
+    from scipy.ndimage import distance_transform_edt
+
+    pad = [tuple(int(not cut) for cut in sides) for sides in cut_sides]
+    padded = np.pad(mask, pad)
+    if np.all(padded):
+        return np.full(mask.shape, np.inf)
+    crop = tuple(slice(before, before + n) for (before, _), n in zip(pad, mask.shape))
+    return distance_transform_edt(padded)[crop]
+
+
 def create_patch_mask(
     h: int,
     w: int,

@@ -53,7 +53,8 @@ There are two valid signatures depending on whether you want to measure **every 
 
 **Arguments:**
 
-*   ``regionmask`` (*ndarray*): A binary mask of the cell within its bounding box.
+*   ``regionmask`` (*ndarray*): A binary mask of the cell within its bounding box. The box stops at the cell, whose sides touch the border of the array: use ``celldetective.utils.masks.distance_to_edge(regionmask, cut_sides)`` for distances to the edge.
+*   ``cut_sides`` (*tuple, optional*): If present, receives which sides of the box are on the border of the image, ``((top, bottom), (left, right))``: a cell cut there has no edge on that side. Give it the default ``((False, False), (False, False))``.
 *   ``intensity_image`` (*ndarray*): The intensity image crop. Unlike scikit-image's default ``regionprops``, the background is **not zeroed** — threshold-based analysis within the bounding box is valid.
 *   ``target_channel`` (*str, optional*): If present, its **default value** declares which channel this function applies to. Celldetective reads the default via ``inspect.signature`` and calls the function only for that channel; you never pass it yourself.
 *   ``**kwargs``: Required to absorb extra arguments passed by the framework.
