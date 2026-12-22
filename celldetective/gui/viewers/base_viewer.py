@@ -793,17 +793,22 @@ class StackVisualizer(CelldetectiveWidget):
 
     def locate_labels_virtual(self) -> None:
         """Find the label images of ``cell_type`` on disk, by frame, and read the current one."""
+        self.mask_paths = self.find_label_paths(self.cell_type)
+        self.label_map = self.map_label_paths(self.mask_paths)
+        self.init_label = self.read_label(self.current_time_index)
+
+    @staticmethod
+    def map_label_paths(paths) -> dict:
+        """Frame index -> label image path, from the last number of each file name (0000 -> 0)."""
         import re
         from pathlib import Path
 
-        self.mask_paths = self.find_label_paths(self.cell_type)
-        self.label_map = {}
-        for path in self.mask_paths:
-            # The last number of the name is the frame (0000 -> 0).
+        label_map = {}
+        for path in paths:
             numbers = re.findall(r"(\d+)", Path(path).stem)
             if numbers:
-                self.label_map[int(numbers[-1])] = path
-        self.init_label = self.read_label(self.current_time_index)
+                label_map[int(numbers[-1])] = path
+        return label_map
 
     def read_label(self, frame: int) -> np.ndarray:
         """The label image of a frame on disk, empty if the frame has none."""

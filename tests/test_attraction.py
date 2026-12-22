@@ -135,6 +135,17 @@ def test_shift_tracks_keeps_the_motion(attracted):
         assert np.ptp(offset, axis=0).max() < 1e-4
 
 
+def test_shift_tracks_of_stacked_tables(attracted):
+    """The tables of several positions stacked repeat their index: each position still gets one offset."""
+    _, effectors = attracted
+    stacked = pd.concat([table.reset_index(drop=True) for _, table in effectors.groupby("position")])
+    # Positions of different lengths, whose indices only partly overlap.
+    stacked = pd.concat([stacked, stacked[stacked["FRAME"] < 10].assign(position="short").reset_index(drop=True)])
+    shifted = shift_tracks(stacked, SIZE, seed=0)
+    expected = shift_tracks(stacked.reset_index(drop=True), SIZE, seed=0)
+    pd.testing.assert_frame_equal(shifted.reset_index(drop=True), expected.reset_index(drop=True))
+
+
 def test_nearest_target_distances_place_attracted_effectors_closer(attracted, blind):
     near = nearest_target_distances(*attracted, shape=SIZE, bins=[CONTACT + 9], n_shifts=49).iloc[0]
     assert near["fraction"] > near["null_high"] and near["ratio"] > 1.4

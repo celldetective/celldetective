@@ -48,6 +48,7 @@ import numpy as np
 import pandas as pd
 
 from celldetective import get_logger
+from celldetective.utils.data_cleaning import COUNT_PREFIXES, neighborhood_name
 from celldetective.utils.maths import wilson_interval
 
 logger = get_logger(__name__)
@@ -83,24 +84,18 @@ def contact_exposure(table: pd.DataFrame, neighborhood: str, covariate: str = "i
     return (counts > 0).astype(int) if covariate == "in_contact" else counts
 
 
-def _event_columns(event: str) -> Tuple[str, str]:
-    """``(class_<event>, t_<event>)`` from ``death``, ``t_death`` or ``class_death``."""
+def event_name(event: str) -> str:
+    """``death`` from ``death``, ``t_death`` or ``class_death``."""
     for prefix in ("t_", "class_"):
         if event.startswith(prefix):
             event = event[len(prefix):]
+    return event
+
+
+def _event_columns(event: str) -> Tuple[str, str]:
+    """``(class_<event>, t_<event>)`` from ``death``, ``t_death`` or ``class_death``."""
+    event = event_name(event)
     return f"class_{event}", f"t_{event}"
-
-
-#: The prefixes of the counts of neighbors a neighborhood writes in the table of its reference cells.
-COUNT_PREFIXES = ("inclusive_count_", "intermediate_count_", "exclusive_count_")
-
-
-def neighborhood_name(neighborhood: str) -> str:
-    """The neighborhood column from any of its derived column names."""
-    for prefix in ("status_", *COUNT_PREFIXES):
-        if neighborhood.startswith(prefix):
-            return neighborhood[len(prefix):]
-    return neighborhood
 
 
 def neighborhoods_of(columns: Sequence[str]) -> list:
@@ -287,8 +282,6 @@ def _covariate_rates(table, covariate, bins, baseline, max_levels, n_boot, rng) 
     binned, labels = _apply_bins(values, edges)
     kept = binned.notna().to_numpy()
     table, binned = table[kept], binned[kept]
-    if table.empty:
-        return None
     if table.empty:
         return None
     b = pd.Categorical(binned, categories=labels).codes
@@ -559,15 +552,13 @@ def time_varying_table(
     # measurement is missing because the cell was not detected on that
     # frame: it keeps its last value; frames before its first measurement
     # stay missing and are left out of the fit.
-    contact_site = [c for c in extra if c.startswith(("contact_", *COUNT_PREFIXES))]
-    measured = [c for c in extra if c not in contact_site]
-    filled = pd.concat(
-        [grid[contact_site].astype(float).fillna(0),
-         grid[measured].astype(float).groupby(row_of_cell).ffill()],
-        axis=1,
-    )
     for col in extra:
-        covariates[col] = filled[col].to_numpy(dtype=float)
+        values = grid[col].astype(float)
+        if col.startswith(("contact_", *COUNT_PREFIXES)):
+            values = values.fillna(0)
+        else:
+            values = values.groupby(row_of_cell).ffill()
+        covariates[col] = values.to_numpy()
 
     # When each cell is followed, and whether its event is seen.
     t_event = cells[time_col].to_numpy(dtype=float)
@@ -943,18 +934,19 @@ def fit_delay_range(
     # Two parameters, the ends of the range: the 95% region of the likelihood ratio.
     drop = chi2.ppf(0.95, 2) / 2
     groups = _condition_groups(reference, split_by)
+    # The contact history reaches back before the origin the cells are followed from.
+    history_options = {k: v for k, v in table_options.items() if k != "origin"}
+    lags = list(range(max_lag + 1))
     surfaces = []
     for condition, cells in groups:
         table = time_varying_table(cells, neighborhood, event, lag=max_lag, **table_options)
         keys = ["cell", "start"]
-        # The contact k frames before each interval, from the long table at lag k.
-        history = np.column_stack([
-            table[keys].merge(
-                time_varying_table(cells, neighborhood, event, lag=k, **table_options)[keys + [covariate]],
-                on=keys, how="left",
-            )[covariate].to_numpy(dtype=float)
-            for k in range(max_lag + 1)
-        ]) if len(table) else np.zeros((0, max_lag + 1))
+        # The contact k frames before each interval: that of the same cell k rows above.
+        full = time_varying_table(cells, neighborhood, event, lag=0, **history_options)
+        contact = full.groupby("cell", sort=False)[covariate]
+        lagged = pd.concat([full[keys], *[contact.shift(k).rename(k) for k in lags]], axis=1)
+        history = (table[keys].merge(lagged, on=keys, how="left")[lags].to_numpy(dtype=float)
+                   if len(table) else np.zeros((0, len(lags))))
         base = table[["cell", "start", "stop", "event", *strata]]
         rows = []
         for lo in range(max_lag + 1):

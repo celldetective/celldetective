@@ -37,6 +37,7 @@ from celldetective.utils.experiment import (
     extract_well_name_and_number,
     extract_position_name,
     get_config,
+    get_movie_prefix,
     interpret_wells_and_positions,
     get_position_movie_path,
     get_positions_in_well,
@@ -174,11 +175,6 @@ def _output_path(stack_path: str, prefix: Optional[str]) -> str:
     return os.sep.join([path, file if prefix is None else "_".join([prefix, file])])
 
 
-def _configured_movie_prefix(experiment: str) -> str:
-    """Movie prefix of the experiment configuration."""
-    return config_section_to_dict(get_config(experiment), "MovieSettings")["movie_prefix"]
-
-
 def already_corrected_movies(
     experiment: str,
     well_option: Union[str, int, List[Union[str, int]]] = "*",
@@ -244,7 +240,7 @@ def first_step_outputs(
 
 def _selected_movies(experiment: str, well_option, position_option):
     """Yield ``(position, stack_path)`` for each selected position holding a movie."""
-    movie_prefix = _configured_movie_prefix(experiment)
+    movie_prefix = get_movie_prefix(experiment)
     for _, _, positions in _iter_wells(
         experiment, well_option, position_option, show_progress=False
     ):
@@ -516,7 +512,7 @@ def _well_background_stacks(
     dict
         The path of the stack for each position of the well that has one.
     """
-    movie_prefix = _configured_movie_prefix(experiment)
+    movie_prefix = get_movie_prefix(experiment)
     stacks = {}
     for position in get_positions_in_well(well_path):
         stack_path = _position_stack(position, None, source_stacks)

@@ -1,6 +1,6 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QVBoxLayout, QLabel, QButtonGroup, QRadioButton, QHBoxLayout
-from typing import Optional
+from typing import Optional, Tuple
 
 
 class OperationLayout(QVBoxLayout):
@@ -43,6 +43,11 @@ class OperationLayout(QVBoxLayout):
 
         self.clip_group.addButton(self.clip_btn)
         self.clip_group.addButton(self.clip_not_btn)
+
+    def values(self) -> Tuple[str, bool]:
+        """The operation, and whether to clip, which only applies to a subtraction."""
+        subtract = self.subtract_btn.isChecked()
+        return "subtract" if subtract else "divide", subtract and self.clip_btn.isChecked()
 
     def generate_layout(self):
         """Generate the layout."""

@@ -30,10 +30,13 @@ import logging
 import os
 from itertools import product
 
-from celldetective.utils.masks import contour_of_instance_segmentation
-from celldetective.utils.data_cleaning import extract_identity_col
+from celldetective.utils.data_cleaning import (
+    COUNT_PREFIXES,
+    extract_identity_col,
+    neighborhood_name,
+)
 from scipy.spatial.distance import cdist
-from scipy.ndimage import binary_dilation
+from scipy.ndimage import binary_dilation, distance_transform_edt, find_objects
 from celldetective.utils.image_loaders import (
     locate_labels,
     locate_stack,
@@ -60,6 +63,25 @@ def _neigh_col(mode: str, kind: str, d: float) -> str:
     return f"neighborhood_{'self' if mode == 'self' else '2'}_{kind}_{d}_px"
 
 
+def _population_column(column: str, population: List[str]) -> str:
+    """Name a two-population neighborhood column after its populations:
+    ``neighborhood_2_`` becomes ``neighborhood_(A-B)_``. Self neighborhoods
+    keep their name."""
+    if population[0] == population[1]:
+        return column
+    return column.replace(
+        "neighborhood_2_", f"neighborhood_({population[0]}-{population[1]})_", 1
+    )
+
+
+def neighborhood_column(population: List[str], kind: str, d: float) -> str:
+    """Name, in the saved tables, of the ``circle`` or ``contact``
+    neighborhood of distance ``d`` of the reference population
+    ``population[0]`` with the neighbor population ``population[1]``."""
+    mode = "self" if population[0] == population[1] else "two-pop"
+    return _population_column(_neigh_col(mode, kind, d), population)
+
+
 def _as_list(value: Any) -> list:
     return value if isinstance(value, list) else [value]
 
@@ -75,20 +97,24 @@ def _frames(
             progress_callback(i + 1, len(timeline))
 
 
+def _no_neighbors(df: pd.DataFrame) -> np.ndarray:
+    """The neighbor lists of a table before any is known: NaN on each row."""
+    return np.full(len(df), np.nan, dtype=object)
+
+
 def _fill_neighborhood_at_t(
     time_index: int,
     setA: pd.DataFrame,
     setB: pd.DataFrame,
     dist_map: np.ndarray,
     cutoff: float,
+    neighbors_A: np.ndarray,
+    neighbors_B: np.ndarray,
     intersection_map: Optional[np.ndarray] = None,
     attention_weight: Optional[bool] = None,
     include_dead_weight: bool = False,
     symmetrize: bool = False,
     compute_cum_sum: bool = False,
-    weights: Optional[np.ndarray] = None,
-    closest_A: Optional[np.ndarray] = None,
-    neigh_col: str = "",
     column_labelsA: Optional[Dict[str, str]] = None,
     column_labelsB: Optional[Dict[str, str]] = None,
     statusA: Optional[str] = None,
@@ -96,7 +122,7 @@ def _fill_neighborhood_at_t(
     presence: Optional[Dict[Any, Dict[Any, Tuple[int, float]]]] = None,
 ) -> None:
     """
-    Writes the neighbors of the cells of set A at one time point, for a
+    Lists the neighbors of the cells of set A at one time point, for a
     distance or a contact neighborhood.
 
     Parameters
@@ -111,6 +137,9 @@ def _fill_neighborhood_at_t(
         Distance matrix between the cells of setA and setB at ``time_index``.
     cutoff : float
         Cells of B at a distance up to ``cutoff`` are neighbors.
+    neighbors_A, neighbors_B : ndarray of object
+        The neighbor list of each row of setA and setB, filled here for the
+        rows at ``time_index`` (writing cell by cell in the table is slow).
     intersection_map : ndarray, optional
         Overlap (in pixels) between the masks of A and B, for a contact
         neighborhood. When given, each neighbor also lists its
@@ -120,15 +149,9 @@ def _fill_neighborhood_at_t(
     include_dead_weight : bool, optional
         Whether to include dead cells in weight computation.
     symmetrize : bool, optional
-        Whether to update setB with neighborhood info from setA.
+        Whether to fill ``neighbors_B`` with the neighborhood info from setA.
     compute_cum_sum : bool, optional
         Whether to compute cumulative presence.
-    weights : ndarray, optional
-        Precomputed attention weights.
-    closest_A : ndarray, optional
-        IDs of closest cells in setA.
-    neigh_col : str
-        Column name to store neighborhood data.
     column_labelsA : dict, optional
         Column mapping for set A.
     column_labelsB : dict, optional
@@ -145,14 +168,19 @@ def _fill_neighborhood_at_t(
     """
 
     def frame_data(df, labels, status):
-        at_t = df[labels["time"]] == time_index
+        at_t = (df[labels["time"]] == time_index).to_numpy()
         # IDs and statuses are taken from one array, so that they share its dtype.
         columns = [labels["x"], labels["y"], labels["track"], status]
         data = df.loc[at_t, columns].to_numpy()
-        return df.index[at_t], data[:, 2], data[:, -1]
+        return np.flatnonzero(at_t), data[:, 2], data[:, -1]
 
-    index_A, ids_A, status_A = frame_data(setA, column_labelsA, statusA)
-    index_B, ids_B, status_B = frame_data(setB, column_labelsB, statusB)
+    rows_A, ids_A, status_A = frame_data(setA, column_labelsA, statusA)
+    rows_B, ids_B, status_B = frame_data(setB, column_labelsB, statusB)
+
+    if attention_weight:
+        weights, closest_A = compute_attention_weight(
+            dist_map, cutoff, status_A, ids_A, axis=1, include_dead_weight=include_dead_weight
+        )
 
     for k in range(dist_map.shape[0]):
 
@@ -218,15 +246,13 @@ def _fill_neighborhood_at_t(
                     sym_dico.update(
                         {"weight": weight_A, "closest": bool(neighs_B[n] == closest_B_cell)}
                     )
-                sym_neigh = setB.at[index_B[j], neigh_col]
-                if not isinstance(sym_neigh, list):
-                    sym_neigh = []
-                sym_neigh.append(sym_dico)
-                setB.at[index_B[j], neigh_col] = sym_neigh
+                if not isinstance(neighbors_B[rows_B[j]], list):
+                    neighbors_B[rows_B[j]] = []
+                neighbors_B[rows_B[j]].append(sym_dico)
 
             neighs.append(neigh_dico)
 
-        setA.at[index_A[k], neigh_col] = neighs
+        neighbors_A[rows_A[k]] = neighs
 
         if compute_cum_sum:
             for neigh in neighs:
@@ -274,25 +300,34 @@ def _contact_site_mask(
         to cell A and are within ``border`` pixels of cell B.
     """
     lB = labelsA if labelsB is None else labelsB
-    mask_B = lB == mask_id_B
     zone = np.zeros(labelsA.shape, dtype=bool)
-    rows, cols = np.nonzero(mask_B)
+    rows, cols = np.nonzero(lB == mask_id_B)
     if rows.size == 0:
         return zone
-    # Dilate only around B: no pixel further than the radius can be reached.
-    radius = max(1, border)
-    box = (
-        slice(max(rows.min() - radius, 0), rows.max() + radius + 1),
-        slice(max(cols.min() - radius, 0), cols.max() + radius + 1),
-    )
-    zone[box] = binary_dilation(mask_B[box], iterations=radius) & (
-        labelsA[box] == mask_id_A
-    )
+    extent_B = (slice(rows.min(), rows.max() + 1), slice(cols.min(), cols.max() + 1))
+    box, zone_in_box = _contact_zone(labelsA, lB, mask_id_A, mask_id_B, extent_B, border)
+    zone[box] = zone_in_box
     return zone
 
 
+def _contact_zone(
+    labelsA: np.ndarray,
+    labelsB: np.ndarray,
+    mask_id_A: int,
+    mask_id_B: int,
+    extent_B: Tuple[slice, slice],
+    border: int,
+) -> Tuple[Tuple[slice, slice], np.ndarray]:
+    """The contact zone of `_contact_site_mask`, only in the box it can reach
+    around the bounding box ``extent_B`` of cell B. Returns the box and the
+    zone in it."""
+    radius = max(1, border)
+    box = tuple(slice(max(s.start - radius, 0), s.stop + radius) for s in extent_B)
+    near_B = binary_dilation(labelsB[box] == mask_id_B, iterations=radius)
+    return box, near_B & (labelsA[box] == mask_id_A)
+
+
 def _measure_contact_intensity_at_t(
-    time_index: int,
     setA: pd.DataFrame,
     setA_t: pd.DataFrame,
     setB_t: pd.DataFrame,
@@ -323,27 +358,25 @@ def _measure_contact_intensity_at_t(
 
     Parameters
     ----------
-    time_index : int
-        Current frame index (used only for logging).
     setA : pd.DataFrame
         Full (all-timepoints) DataFrame for population A.  Results are
         written here.
     setA_t : pd.DataFrame
-        Subset of ``setA`` at ``time_index``.
+        Subset of ``setA`` at one time point.
     setB_t : pd.DataFrame
-        Subset of setB at ``time_index``.
+        Subset of setB at the same time point.
     labelsA : ndarray
-        Label image for population A at ``time_index``.
+        Label image for population A at that time point.
     labelsB : ndarray or None
-        Label image for population B at ``time_index``.
+        Label image for population B at that time point.
     intensity_image : ndarray, shape (Y, X, C)
-        Multi-channel intensity image at ``time_index``.
+        Multi-channel intensity image at that time point.
     channel_names : list of str
         Names of the C channels in ``intensity_image``.
     dist_map : ndarray, shape (nA, nB)
         Distance matrix; non-contact pairs have value ``_NOT_NEIGHBOR``.
     border : float
-        Contact border size in pixels (passed to ``_contact_site_mask``).
+        Contact border size in pixels (see ``_contact_site_mask``).
     column_labelsA : dict
         Column label mapping for setA (keys: 'mask_id', etc.).
     column_labelsB : dict
@@ -352,15 +385,21 @@ def _measure_contact_intensity_at_t(
     mask_ids_A = setA_t[column_labelsA["mask_id"]].to_numpy()
     mask_ids_B = setB_t[column_labelsB["mask_id"]].to_numpy()
     border_int = max(1, int(round(border)))
+    lB = labelsA if labelsB is None else labelsB
+    extents_B = find_objects(lB.astype(int))  # bounding box of label i + 1
 
     for k, (idx, mask_id_A) in enumerate(zip(setA_t.index, mask_ids_A)):
         row_dist = dist_map[k, :]
         if not np.any(row_dist < _ANY_CONTACT):
             continue
 
-        mask_id_B = mask_ids_B[int(np.argmin(row_dist))]
-        contact_zone = _contact_site_mask(
-            labelsA, labelsB, int(mask_id_A), int(mask_id_B), border=border_int
+        # Two cells in contact both have a mask.
+        mask_id_B = int(mask_ids_B[int(np.argmin(row_dist))])
+        extent_B = extents_B[mask_id_B - 1] if 0 < mask_id_B <= len(extents_B) else None
+        if extent_B is None:
+            continue
+        box, contact_zone = _contact_zone(
+            labelsA, lB, int(mask_id_A), mask_id_B, extent_B, border_int
         )
         if not np.any(contact_zone):
             continue
@@ -371,7 +410,7 @@ def _measure_contact_intensity_at_t(
                 if intensity_image.ndim == 3
                 else intensity_image
             )
-            pixels = ch_img[contact_zone].astype(float)
+            pixels = ch_img[box][contact_zone].astype(float)
             setA.at[idx, f"contact_{ch_name}_mean"] = float(np.mean(pixels))
             setA.at[idx, f"contact_{ch_name}_max"] = float(np.max(pixels))
             setA.at[idx, f"contact_{ch_name}_std"] = float(np.std(pixels))
@@ -421,8 +460,6 @@ def _compute_mask_contact_dist_maps(
 
     coordinates_A = setA.loc[:, [column_labelsA["x"], column_labelsA["y"]]].to_numpy()
     coordinates_B = setB.loc[:, [column_labelsB["x"], column_labelsB["y"]]].to_numpy()
-    ids_A = setA.loc[:, column_labelsA["track"]].to_numpy()
-    ids_B = setB.loc[:, column_labelsB["track"]].to_numpy()
     mask_ids_A = setA.loc[:, column_labelsA["mask_id"]].to_numpy()
     mask_ids_B = setB.loc[:, column_labelsB["mask_id"]].to_numpy()
 
@@ -437,12 +474,13 @@ def _compute_mask_contact_dist_maps(
     overlaps = {}
     if labelsB is not None:
         both = (labelsA != 0) & (labelsB != 0)
+        # Each pair as one integer: much faster to count than rows.
+        base = int(labelsB.max()) + 1
         pairs, counts = np.unique(
-            np.stack([labelsA[both], labelsB[both]], axis=1),
-            axis=0,
+            labelsA[both].astype(np.int64) * base + labelsB[both].astype(np.int64),
             return_counts=True,
         )
-        overlaps = {(int(a), int(b)): int(c) for (a, b), c in zip(pairs, counts)}
+        overlaps = {divmod(int(pair), base): int(c) for pair, c in zip(pairs, counts)}
 
     # Row of the first cell with each mask label.
     row_A, row_B = {}, {}
@@ -451,10 +489,14 @@ def _compute_mask_contact_dist_maps(
     for i, m in enumerate(mask_ids_B):
         row_B.setdefault(m, i)
 
+    surroundings_A = _surroundings(labelsA)
+    surroundings_B = None if labelsB is None else _surroundings(labelsB)
+
     maps = []
     for distance in distances:
-        contact_pairs = contact_neighborhood(
-            labelsA, labelsB=labelsB, border=distance, connectivity=2
+        contact_pairs = _pairs_in_contact(
+            _grow_masks(labelsA, distance, surroundings_A),
+            None if labelsB is None else _grow_masks(labelsB, distance, surroundings_B),
         )
         dist_map = center_dist.copy()
         intersection_map = np.zeros_like(dist_map, dtype=float)
@@ -467,15 +509,10 @@ def _compute_mask_contact_dist_maps(
                     f"Contact pair ({mask_A}, {mask_B}) not found in DataFrame mask IDs; skipping."
                 )
                 continue
-            intersection = overlaps.get((int(mask_A), int(mask_B)), 0)
             not_in_contact[idx_A, idx_B] = False
             if mode == "self":
                 not_in_contact[idx_B, idx_A] = False
-            intersection_map[idx_A, idx_B] = intersection
-            logger.debug(
-                f"Ref cell #{ids_A[idx_A]} matched with neigh. cell #{ids_B[idx_B]}..."
-            )
-            logger.debug(f"Computed intersection: {intersection} px...")
+            intersection_map[idx_A, idx_B] = overlaps.get((int(mask_A), int(mask_B)), 0)
 
         dist_map[not_in_contact] = _NOT_NEIGHBOR
         maps.append((dist_map, intersection_map))
@@ -570,26 +607,12 @@ def set_live_status(
     return setA, setB, status
 
 
-_COUNT_PREFIXES = tuple(f"{m}_count_" for m in _METRICS) + ("mean_count_",)
-
-
-def _population_column(column: str, population: List[str]) -> str:
-    """Name a two-population neighborhood column after its populations:
-    ``neighborhood_2_`` becomes ``neighborhood_(A-B)_``. Self neighborhoods
-    keep their name."""
-    if population[0] == population[1]:
-        return column
-    return column.replace(
-        "neighborhood_2_", f"neighborhood_({population[0]}-{population[1]})_", 1
-    )
-
-
 def _rename_counts_to_populations(
     df: pd.DataFrame, population: List[str]
 ) -> pd.DataFrame:
     """Rename the count and mean columns of a two-population neighborhood
     after its populations."""
-    counts = [c for c in df.columns if c.startswith(_COUNT_PREFIXES)]
+    counts = [c for c in df.columns if c.startswith((*COUNT_PREFIXES, "mean_count_"))]
     return df.rename(columns={c: _population_column(c, population) for c in counts})
 
 
@@ -599,8 +622,7 @@ def _drop_recomputed_columns(
     """Drop the neighbor, count and mean columns of the neighborhoods about
     to be computed, left by a previous run, so that computing one again
     replaces it instead of adding a duplicate column."""
-    mode = "self" if population[0] == population[1] else "two-pop"
-    names = [_population_column(_neigh_col(mode, kind, d), population) for d in distance]
+    names = [neighborhood_column(population, kind, d) for d in distance]
     stale = [
         c
         for c in df.columns
@@ -755,6 +777,7 @@ def distance_cut_neighborhood(
             )
         ).astype(int)
         presence = {}
+        neighbors_A, neighbors_B = _no_neighbors(setA), _no_neighbors(setB)
         for t in _frames(timeline, progress_callback):
 
             at_t_A = setA[cl[0]["time"]] == t
@@ -768,37 +791,25 @@ def distance_cut_neighborhood(
             if mode == "self":
                 np.fill_diagonal(dist_map, _NOT_NEIGHBOR)
 
-            weights = None
-            closest_A = None
-            if attention_weight:
-                weights, closest_A = compute_attention_weight(
-                    dist_map,
-                    d,
-                    setA.loc[at_t_A, status[0]].to_numpy(),
-                    setA.loc[at_t_A, cl[0]["track"]].to_numpy(),
-                    axis=1,
-                    include_dead_weight=include_dead_weight,
-                )
-
             _fill_neighborhood_at_t(
                 t,
                 setA,
                 setB,
                 dist_map,
                 d,
+                neighbors_A,
+                neighbors_B,
                 attention_weight=attention_weight,
                 include_dead_weight=include_dead_weight,
                 symmetrize=symmetrize,
                 compute_cum_sum=compute_cum_sum,
-                weights=weights,
-                closest_A=closest_A,
-                neigh_col=neigh_col,
                 column_labelsA=cl[0],
                 column_labelsB=cl[1],
                 statusA=status[0],
                 statusB=status[1],
                 presence=presence,
             )
+        setA[neigh_col], setB[neigh_col] = neighbors_A, neighbors_B
 
     return setA, setB
 
@@ -1152,34 +1163,25 @@ def compute_neighborhood_metrics(
     columns = [(m, "") for m in metrics]
     columns += [(m, s) for m in metrics for s, _ in statuses[1:]]
 
-    for _, group in neigh_table.groupby(groupbycols):
-        group = group.dropna(subset=[neigh_col])
-        neighbors = group[neigh_col].to_numpy()
+    # The cells to count: with a track and a list of neighbors, even empty.
+    counted = neigh_table[[*groupbycols, neigh_col]].notna().all(axis=1).to_numpy()
+    lists = neigh_table.loc[counted, neigh_col]
+    # Every neighbor of every cell, and the row of its cell.
+    cell = np.repeat(np.arange(len(lists)), [len(neighs) for neighs in lists])
+    weight, status, closest = (
+        np.array([n.get(key, default) for neighs in lists for n in neighs], dtype=float)
+        for key, default in (("weight", np.nan), ("status", np.nan), ("closest", False))
+    )
 
-        counts = {
-            (m, s): np.zeros(len(neighbors), dtype=int if (m, s) == ("inclusive", "") else float)
-            for m, s in columns
-        }
-        for t, neighs_at_t in enumerate(neighbors):
-            weights = np.array([n.get("weight", np.nan) for n in neighs_at_t], dtype=float)
-            status = [n.get("status", np.nan) for n in neighs_at_t]
-            closest = np.array([n.get("closest", False) == 1.0 for n in neighs_at_t], dtype=bool)
-
-            for suffix, s in statuses:
-                if s is None:
-                    kept = np.ones(len(neighs_at_t), dtype=bool)
-                else:
-                    kept = np.array([x == s for x in status], dtype=bool)
-                values = {
-                    "inclusive": np.count_nonzero(kept),
-                    "intermediate": np.sum(weights[kept]),
-                    "exclusive": np.count_nonzero(closest & kept),
-                }
-                for m in metrics:
-                    counts[(m, suffix)][t] = values[m]
-
-        for m, s in columns:
-            neigh_table.loc[group.index, f"{m}_count_{s}{neigh_col}"] = counts[(m, s)]
+    for m, suffix in columns:
+        kept = np.ones(len(cell), dtype=bool) if suffix == "" else status == dict(statuses)[suffix]
+        if m == "exclusive":
+            kept = kept & (closest == 1)
+        counts = np.full(len(neigh_table), np.nan)
+        counts[counted] = np.bincount(
+            cell[kept], weights=weight[kept] if m == "intermediate" else None, minlength=len(lists)
+        )
+        neigh_table[f"{m}_count_{suffix}{neigh_col}"] = counts
 
     return neigh_table
 
@@ -1199,16 +1201,13 @@ def _mean_neighborhood_around_event(
     suffix = "_after_event" if after else "_before_event"
 
     if event_time_col is None:
-        # Without an event, the mean up to it covers the whole observation
-        # time, and there is nothing after it.
-        if not after:
-            logger.info(
-                "No event time was provided... Estimating the mean neighborhood over the whole observation time..."
-            )
-        neigh_table.loc[:, "event_time_temp"] = (
-            None if after else neigh_table["FRAME"].max()
+        if after:
+            return neigh_table  # nothing is after no event
+        # Without an event, the mean up to it covers the whole observation time.
+        logger.info(
+            "No event time was provided... Estimating the mean neighborhood over the whole observation time..."
         )
-        event_time_col = "event_time_temp"
+        last_frame = neigh_table["FRAME"].max()
         suffix = ""
 
     for _, group in neigh_table.groupby(groupbycols):
@@ -1217,7 +1216,9 @@ def _mean_neighborhood_around_event(
         if len(group) == 0:
             continue
 
-        event_time = group[event_time_col].to_numpy()[0]
+        event_time = (
+            last_frame if event_time_col is None else group[event_time_col].to_numpy()[0]
+        )
         if after:
             if event_time is None or not event_time >= 0.0:
                 continue
@@ -1239,8 +1240,6 @@ def _mean_neighborhood_around_event(
                     group.index, f"mean_count_{metric}_{neigh_col}{suffix}"
                 ] = np.nanmean(counts)
 
-    if event_time_col == "event_time_temp":
-        neigh_table = neigh_table.drop(columns="event_time_temp")
     return neigh_table
 
 
@@ -1352,28 +1351,48 @@ def contact_neighborhood(
         the labels of A are negative.
     """
 
-    labelsA = labelsA.astype(float)
-    if labelsB is not None:
-        labelsB = labelsB.astype(float)
+    labels = [
+        None if lbl is None else _grow_masks(lbl.astype(float), border)
+        for lbl in (labelsA, labelsB)
+    ]
+    return _pairs_in_contact(*labels, connectivity=connectivity)
 
-    if border > 0:
-        # Grow every mask by the border, so that masks this close touch.
-        for labels in [labelsA] if labelsB is None else [labelsA, labelsB]:
-            edge = contour_of_instance_segmentation(
-                label=labels, distance=-border
-            ).astype(float)
-            on_edge = edge > 0
-            labels[on_edge] = edge[on_edge]
 
+def _surroundings(labels: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """For each pixel of a label image, the distance to the closest mask (0
+    inside the masks) and the label of this mask."""
+    distance, (rows, cols) = distance_transform_edt(labels == 0, return_indices=True)
+    return distance, labels[rows, cols]
+
+
+def _grow_masks(
+    labels: np.ndarray,
+    border: float,
+    surroundings: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+) -> np.ndarray:
+    """Grows every mask by ``border`` pixels, without overlap, so that masks
+    this close touch. ``surroundings``, from `_surroundings`, can be given to
+    grow the same masks by several borders."""
+    if border <= 0:
+        return labels
+    distance, closest = surroundings or _surroundings(labels)
+    return np.where(distance <= border, closest, labels)
+
+
+def _pairs_in_contact(
+    labelsA: np.ndarray, labelsB: Optional[np.ndarray] = None, connectivity: int = 2
+) -> np.ndarray:
+    """The pairs of touching masks, as returned by `contact_neighborhood`."""
     if labelsB is not None:
         # A labels negative, so that pairs across populations have opposite signs.
-        labelsA[labelsA != 0] *= -1
+        labelsA = -labelsA
         label_cases = [merge_labels(labelsA, labelsB), merge_labels(labelsB, labelsA)]
     else:
         label_cases = [labelsA]
 
+    # The pairs are sorted: one order of each is enough.
     pairs = np.concatenate(
-        [find_contact_neighbors(lbl, connectivity=connectivity) for lbl in label_cases]
+        [find_contact_neighbors(lbl, connectivity, both_orders=False) for lbl in label_cases]
     )
     pairs = np.sort(pairs, axis=1)
     if labelsB is not None:
@@ -1401,7 +1420,9 @@ def merge_labels(labelsA: np.ndarray, labelsB: np.ndarray) -> np.ndarray:
     return np.where(labelsB != 0, labelsB, labelsA).astype(float)
 
 
-def find_contact_neighbors(labels: np.ndarray, connectivity: int = 2) -> np.ndarray:
+def find_contact_neighbors(
+    labels: np.ndarray, connectivity: int = 2, both_orders: bool = True
+) -> np.ndarray:
     """
     Finds touching neighbors in a label image.
 
@@ -1411,12 +1432,14 @@ def find_contact_neighbors(labels: np.ndarray, connectivity: int = 2) -> np.ndar
         Label image.
     connectivity : int, optional
         1 for the 4 nearest pixels, 2 to add the diagonals. Default is 2.
+    both_orders : bool, optional
+        Whether to list each pair of pixels in both orders (default) or once.
 
     Returns
     -------
     ndarray
         The labels of every pair of adjacent foreground pixels with different
-        labels (touching masks), in both orders.
+        labels (touching masks), in both orders unless ``both_orders`` is False.
     """
 
     if labels.ndim != 2:
@@ -1426,6 +1449,8 @@ def find_contact_neighbors(labels: np.ndarray, connectivity: int = 2) -> np.ndar
     for dy, dx in product((-1, 0, 1), repeat=2):
         if (dy, dx) == (0, 0) or abs(dy) + abs(dx) > connectivity:
             continue
+        if not both_orders and (dy, dx) < (0, 0):
+            continue  # the opposite direction visits the same pixels
         # Each pixel and its neighbor at (dy, dx).
         center = labels[max(-dy, 0) : height - max(dy, 0), max(-dx, 0) : width - max(dx, 0)]
         neighbor = labels[max(dy, 0) : height + min(dy, 0), max(dx, 0) : width + min(dx, 0)]
@@ -1544,6 +1569,8 @@ def mask_contact_neighborhood(
                         setA[col] = np.nan
 
     presences = [{} for _ in distances]
+    # The neighbor lists of A and B, per distance.
+    neighbor_lists = [(_no_neighbors(setA), _no_neighbors(setB)) for _ in distances]
 
     # Loop over each available timestep; the work on the masks that does not
     # depend on the distance is done once per frame.
@@ -1573,23 +1600,11 @@ def mask_contact_neighborhood(
         if measure_contact_intensity and intensity_images[t] is not None:
             # Read once for all the distances (a lazy stack reads it here).
             image_t = np.asarray(intensity_images[t])
-        for d, neigh_col, presence, (dist_map, intersection_map) in zip(
-            distances, neigh_cols, presences, maps
+        for d, neighbors, presence, (dist_map, intersection_map) in zip(
+            distances, neighbor_lists, presences, maps
         ):
             if mode == "self":
                 np.fill_diagonal(dist_map, _NOT_NEIGHBOR)
-
-            weights = None
-            closest_A = None
-            if attention_weight:
-                weights, closest_A = compute_attention_weight(
-                    dist_map,
-                    _ANY_CONTACT,
-                    setA_t[status[0]].to_numpy(),
-                    setA_t[cl[0]["track"]].to_numpy(),
-                    axis=1,
-                    include_dead_weight=include_dead_weight,
-                )
 
             _fill_neighborhood_at_t(
                 t,
@@ -1597,14 +1612,12 @@ def mask_contact_neighborhood(
                 setB,
                 dist_map,
                 _ANY_CONTACT,
+                *neighbors,
                 intersection_map=intersection_map,
                 attention_weight=attention_weight,
                 include_dead_weight=include_dead_weight,
                 symmetrize=symmetrize,
                 compute_cum_sum=compute_cum_sum,
-                weights=weights,
-                closest_A=closest_A,
-                neigh_col=neigh_col,
                 column_labelsA=cl[0],
                 column_labelsB=cl[1],
                 statusA=status[0],
@@ -1615,7 +1628,6 @@ def mask_contact_neighborhood(
             # With several distances, the last one in contact is kept.
             if image_t is not None:
                 _measure_contact_intensity_at_t(
-                    t,
                     setA,
                     setA_t,
                     setB_t,
@@ -1628,6 +1640,9 @@ def mask_contact_neighborhood(
                     cl[0],
                     cl[1],
                 )
+
+    for neigh_col, (neighbors_A, neighbors_B) in zip(neigh_cols, neighbor_lists):
+        setA[neigh_col], setB[neigh_col] = neighbors_A, neighbors_B
 
     return setA, setB
 
@@ -1773,11 +1788,9 @@ def extract_neighborhood_in_pair_table(
     if neighborhood_key is None:
         if mode not in ["circle", "contact"]:
             raise ValueError("Please set a valid neighborhood computation mode ('circle' or 'contact')")
-        population = [reference_population, neighbor_population]
-        pair_mode = "self" if population[0] == population[1] else "two-pop"
-        neigh_col = _population_column(_neigh_col(pair_mode, mode, distance), population)
+        neigh_col = neighborhood_column([reference_population, neighbor_population], mode, distance)
     else:
-        neigh_col = neighborhood_key.replace("status_", "")
+        neigh_col = neighborhood_name(neighborhood_key)
         if "_(" in neigh_col and ")_" in neigh_col:
             neighbor_population = (
                 neigh_col.split("_(")[-1].split(")_")[0].split("-")[-1]

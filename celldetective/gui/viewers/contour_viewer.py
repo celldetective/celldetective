@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import Optional, Union, Tuple, Any
 
 import numpy as np
@@ -19,7 +18,6 @@ from celldetective.gui.gui_utils import QuickSliderLayout
 from celldetective.gui.viewers.base_viewer import StackVisualizer
 from celldetective import get_logger
 from tifffile import imread
-import re
 
 logger = get_logger(__name__)
 
@@ -144,17 +142,6 @@ class CellEdgeVisualizer(StackVisualizer):
         """Load the cell labels and their edges."""
         super().load_labels()
         self.compute_edge_labels()
-
-    @staticmethod
-    def map_label_paths(paths) -> dict:
-        """Frame index -> label image path, from the last number of each file name (0000 -> 0)."""
-
-        label_map = {}
-        for path in paths:
-            match = re.findall(r"(\d+)", Path(path).stem)
-            if match:
-                label_map[int(match[-1])] = path
-        return label_map
 
     def read_labels(self, frame: int, labels, label_map) -> np.ndarray:
         """The label image of a population at a frame, from ``labels`` (TYX) or
@@ -522,15 +509,6 @@ class ContactEdgeVisualizer(CellEdgeVisualizer):
         from matplotlib.colors import BoundaryNorm
 
         return BoundaryNorm([-0.5, 0.5, max(self.edge_size, 0.25) + 0.5], ncolors=2)
-
-    def grown_masks(self):
-        """Per population: 2 on the mask, 1 on its edge grown by the distance, masked elsewhere."""
-
-        layers = []
-        for distance in self.distances:
-            layer = np.where(distance == 0, 2, np.where(distance <= self.edge_size, 1, 0))
-            layers.append(np.ma.masked_where(layer == 0, layer))
-        return layers
 
     def generate_label_imshow(self):
         """One layer per population, its colors set by :meth:`edge_norm`."""

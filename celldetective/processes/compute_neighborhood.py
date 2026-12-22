@@ -12,10 +12,9 @@ import pandas as pd
 from art import tprint
 
 from celldetective.neighborhood import (
-    _neigh_col,
-    _population_column,
     compute_contact_neighborhood_at_position,
     compute_neighborhood_at_position,
+    neighborhood_column,
 )
 from celldetective.relative_measurements import measure_pair_signals_at_position
 
@@ -184,14 +183,13 @@ class NeighborhoodProcess(Process):
                 distances = [distances]
 
             population = self.protocol["population"]
-            mode = "self" if population[0] == population[1] else "two-pop"
             neigh_type = (
                 "circle"
                 if self.protocol["neighborhood_type"] == "distance_threshold"
                 else "contact"
             )
             for d in distances:
-                neigh_col = _population_column(_neigh_col(mode, neigh_type, d), population)
+                neigh_col = neighborhood_column(population, neigh_type, d)
 
                 pair_protocol = {
                     "reference": self.protocol["population"][0],

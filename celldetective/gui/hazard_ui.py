@@ -32,7 +32,9 @@ from celldetective.hazard import (
     condition_covariates,
     effect_of,
     encode_conditions,
+    event_name,
 )
+from celldetective.gui.annotator_common import NON_SIGNAL_COLUMNS
 from celldetective.gui.base.collapsible import CollapsibleFrame
 from celldetective.gui.base.components import (
     CelldetectiveWidget,
@@ -51,8 +53,7 @@ _DEFAULT_COVARIATES = ("in_contact", "cumulative_contact")
 # Columns of a trajectory table that are bookkeeping, events or neighborhood
 # counts rather than measurements of the cell, besides the metadata columns
 # shared by every table and the conditions of the wells.
-_NOT_FEATURES = {*TABLE_METADATA_COLUMNS, "TRACK_ID", "FRAME", "ID", "label", "generation", "root",
-                 "parent", "state", "dummy", "index", "POSITION_X", "POSITION_Y", "x", "y"}
+_NOT_FEATURES = {*TABLE_METADATA_COLUMNS, *NON_SIGNAL_COLUMNS, "label", "x", "y"}
 _NOT_FEATURE_PREFIXES = ("t_", "class_", "status_", *COUNT_PREFIXES, "mean_count_", "neighborhood_", "contact_",
                          "Unnamed")
 
@@ -184,14 +185,21 @@ def _draw_estimate(ax, x: float, hr: float, a: float, b: float, lo: float, hi: f
     return color, clear
 
 
-def _effect_handles():
+def _effect_legend(ax, series: list):
+    """The legend, beside the axes, of the colors of the effects and, when
+    there are several series, of their markers."""
     from matplotlib.lines import Line2D
 
-    return [
+    handles = [
         Line2D([], [], marker="o", ls="-", color=color, ms=7,
                markerfacecolor=color if effect != _UNCLEAR else "white", label=effect)
         for effect, color in _EFFECTS.items()
     ]
+    if len(series) > 1:
+        handles.append(Line2D([], [], ls="none", label=" "))
+        handles += _series_handles(series)
+    ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1), frameon=False,
+              fontsize=8, labelspacing=0.9, handlelength=1.6, borderaxespad=0)
 
 
 def forest_plot(summary: pd.DataFrame):
@@ -201,7 +209,6 @@ def forest_plot(summary: pd.DataFrame):
     interval lies above 1, blue below 1, an open grey marker when it crosses
     1."""
     import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
 
     fitted = _with_series(summary.dropna(subset=["hazard_ratio"]))
     covariates = list(dict.fromkeys(fitted["covariate"]))
@@ -258,12 +265,7 @@ def forest_plot(summary: pd.DataFrame):
     ax.set_xlim(-0.6, len(covariates) - 0.4)
     style_axes(ax, axis="y")
 
-    handles = _effect_handles()
-    if len(series) > 1:
-        handles.append(Line2D([], [], ls="none", label=" "))
-        handles += _series_handles(series)
-    ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1), frameon=False,
-              fontsize=8, labelspacing=0.9, handlelength=1.6, borderaxespad=0)
+    _effect_legend(ax, series)
     return fig
 
 
@@ -277,7 +279,6 @@ def lag_plot(scan: pd.DataFrame, ranges: Optional[pd.DataFrame] = None):
     `celldetective.hazard.delay_range`) is shaded, the 95% intervals of its
     ends lighter around it."""
     import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
 
     from celldetective.hazard import peak_lag
 
@@ -331,12 +332,7 @@ def lag_plot(scan: pd.DataFrame, ranges: Optional[pd.DataFrame] = None):
     last.set_xlim(min(lags) - 0.6, max(lags) + 0.6)
     last.set_xlabel("lag between the exposure and the event [frames]")
 
-    handles = _effect_handles()
-    if len(series) > 1:
-        handles.append(Line2D([], [], ls="none", label=" "))
-        handles += _series_handles(series)
-    axes[0, 0].legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1), frameon=False,
-                      fontsize=8, labelspacing=0.9, handlelength=1.6, borderaxespad=0)
+    _effect_legend(axes[0, 0], series)
     return fig
 
 
@@ -809,7 +805,7 @@ class ConfigHazard(ResultWindows, SelectedTables, CelldetectiveWidget):
             summary, tables = fit_hazard_per_neighborhood(
                 reference, neighborhoods, event, covariates, lag=self.lag_sb.value(), return_tables=True, **options
             )
-            self.show_table(summary, f"Hazard of {event.replace('t_', '')}: {population}")
+            self.show_table(summary, f"Hazard of {event_name(event)}: {population}")
             if "hazard_ratio" in summary.columns and summary["hazard_ratio"].notna().any():
                 self.show_figure(forest_plot(summary), "Hazard ratios")
             else:
@@ -839,7 +835,7 @@ class ConfigHazard(ResultWindows, SelectedTables, CelldetectiveWidget):
     def run_lag_scan(self, reference, neighborhoods, event, covariates, population, options):
         from celldetective.hazard import PER_FRAME_CONTACT, delay_range, fit_delay_range, fit_hazard_per_lag
 
-        name = event.replace("t_", "")
+        name = event_name(event)
         scan = fit_hazard_per_lag(reference, neighborhoods, event, covariates, range(self.scan_sb.value() + 1),
                                   **options)
         self.show_table(scan, f"Lag scan of the hazard of {name}: {population}")
@@ -873,7 +869,7 @@ class ConfigHazard(ResultWindows, SelectedTables, CelldetectiveWidget):
         if query:
             long = long.query(query)
         rates = event_rates(long, covariates, max_levels=self.levels_sb.value(), split_by=split)
-        name = event.replace("t_", "")
+        name = event_name(event)
         self.show_table(rates, f"Rate of {name} by covariate: {population}")
         self.show_figure(rate_plot(rates, name), f"Rate of {name} by covariate")
 
@@ -893,6 +889,6 @@ class ConfigHazard(ResultWindows, SelectedTables, CelldetectiveWidget):
         binned = binned_event_fraction(outcomes, bins)
         self.show_table(outcomes, f"Contact episodes: {neighborhood}")
         self.show_figure(
-            dose_response_plot(binned, event.replace("t_", ""), window, align), "Event after contact episodes"
+            dose_response_plot(binned, event_name(event), window, align), "Event after contact episodes"
         )
 

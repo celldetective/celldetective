@@ -158,6 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is not positive gives NaN.
 
 ### Changed
+- Contact and circle neighborhoods, their counts and the local background
+  correction take a fraction of the time on fields with many cells.
 - A list of preprocessing corrections runs in one progress window, as the process
   panel does, instead of one per correction. The status names the step, and the top
   bar shows the progress over the whole list.
@@ -189,6 +191,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - in an untracked phenotype table, a cell is selected by its ID and frame.
 
 ### Fixed
+- `shift_tracks` gave some cells the shift of another position when the tables
+  of several positions were stacked without resetting their index, which broke
+  their tracks.
 - Computing neighborhoods over several wells or positions runs in one
   progress window, whose well, position and frame bars advance through the
   whole batch, instead of a window closed and reopened for each position and

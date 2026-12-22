@@ -534,6 +534,36 @@ TABLE_METADATA_COLUMNS = [
     "pharmaceutical_agent",
 ]
 
+# Columns that keep one value per cell or pair when collapsing a table.
+STATIC_COLUMNS = TABLE_METADATA_COLUMNS + [
+    "status",
+    "t0",
+    "class",
+    "TRACK_ID",
+    "neighbor_population",
+    "reference_population",
+    "NEIGHBOR_ID",
+    "REFERENCE_ID",
+    "FRAME",
+]
+
+#: The prefixes of the counts of neighbors a neighborhood writes in the table of its reference cells.
+COUNT_PREFIXES = ("inclusive_count_", "intermediate_count_", "exclusive_count_")
+
+
+def neighborhood_name(neighborhood: str) -> str:
+    """The neighborhood column from any of its derived column names."""
+    for prefix in ("status_", *COUNT_PREFIXES):
+        if neighborhood.startswith(prefix):
+            return neighborhood[len(prefix):]
+    return neighborhood
+
+
+def pair_keys(df: pd.DataFrame) -> List[str]:
+    """The columns telling the pairs of a pair table apart."""
+    keys = [c for c in ("position", "reference_population", "neighbor_population") if c in df.columns]
+    return keys + ["REFERENCE_ID", "NEIGHBOR_ID"]
+
 
 def collapse_trajectories_by_status(
     df: pd.DataFrame,
@@ -564,18 +594,7 @@ def collapse_trajectories_by_status(
         Collapsed dataframe, or None if invalid status.
     """
 
-    static_columns = TABLE_METADATA_COLUMNS + [
-        "status",
-        "t0",
-        "class",
-        "TRACK_ID",
-        "neighbor_population",
-        "reference_population",
-        "NEIGHBOR_ID",
-        "REFERENCE_ID",
-        "FRAME",
-    ]
-    static_columns = [c for c in static_columns if c in df.columns]
+    static_columns = [c for c in STATIC_COLUMNS if c in df.columns]
 
     if status is None or status not in list(df.columns):
         logger.warning("Invalid status selection...")
@@ -669,15 +688,11 @@ def collapse_pairs_by_episode(
         first or last frame the pair is seen, so its duration is a lower
         bound), the columns describing the pair and the reduced measurements.
     """
-    if neighborhood.startswith("status_"):
-        neighborhood = neighborhood[len("status_"):]
-    status = f"status_{neighborhood}"
+    status = f"status_{neighborhood_name(neighborhood)}"
     if status not in pairs.columns:
         raise KeyError(f"Column {status} not found in the pair table.")
 
-    keys = ["position"] if "position" in pairs.columns else []
-    keys += [c for c in ("reference_population", "neighbor_population") if c in pairs.columns]
-    keys += ["REFERENCE_ID", "NEIGHBOR_ID"]
+    keys = pair_keys(pairs)
     static = [
         c for c in TABLE_METADATA_COLUMNS + ["reference_tracked", "neighbors_tracked"]
         if c in pairs.columns and c not in keys

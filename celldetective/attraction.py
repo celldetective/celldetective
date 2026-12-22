@@ -216,9 +216,12 @@ def shift_tracks(
     out = effectors.sort_values(keys + ["TRACK_ID", "FRAME"]).copy()
     tracks = keys + ["TRACK_ID"]
     raw = out.groupby(tracks)[_XY].diff()
-    groups = out.groupby(keys).groups.values() if keys else [out.index]
-    for idx in groups:
-        out.loc[idx, _XY] = np.mod(out.loc[idx, _XY].to_numpy(float) + rng.uniform(0, size), size)
+    # By row number: the tables of several positions stacked repeat their index.
+    groups = out.groupby(keys).indices.values() if keys else [np.arange(len(out))]
+    xy = out[_XY].to_numpy(float, copy=True)
+    for rows in groups:
+        xy[rows] = np.mod(xy[rows] + rng.uniform(0, size), size)
+    out[_XY] = xy
     moved = out.groupby(tracks)[_XY].diff()
     out["shift_seam"] = ((moved - raw).abs() > 1e-6).any(axis=1)
     return out
@@ -351,8 +354,7 @@ def arrival_test(
             rate = obs[0] / obs[1]
             rates = nul[:, 0] / nul[:, 1]
         finite = np.isfinite(rates).any()
-        null_rate = float(np.nanmean(rates)) if finite else np.nan
-        low, high = np.nanpercentile(rates, [2.5, 97.5]) if finite else (np.nan, np.nan)
+        null_rate, low, high = _null_stats(rates) if finite else (np.nan,) * 3
         return {**label, "arrivals": int(obs[0]), "free_steps": int(obs[1]), "rate": rate,
                 "null_rate": null_rate, "null_low": low, "null_high": high,
                 "ratio": rate / null_rate if null_rate else np.nan,
@@ -560,8 +562,7 @@ def nearest_target_distances(
         out = pd.DataFrame({**_window_columns(t_edges, w, time_bins), "distance": radii, "n": n[w],
                             "fraction": fraction[w]})
         if null is not None:
-            for k, v in _null_columns(fraction[w], null[:, w]).items():
-                out[k] = v
+            out = out.assign(**_null_columns(fraction[w], null[:, w]))
         frames.append(out)
     return pd.concat(frames, ignore_index=True)
 
@@ -645,7 +646,8 @@ def pair_correlation(
             for f, points, (tree, _) in _frame_points(field, xy):
                 w = window_of[f]
                 if w >= 0:
-                    out[w] += np.diff(cKDTree(points).count_neighbors(tree, edges))
+                    # The first count is that of the pairs closer than the first edge.
+                    out[w] += cKDTree(points).count_neighbors(tree, edges, cumulative=False)[1:]
         return out
 
     observed = counts([f.xy for _, f in fields])
@@ -654,12 +656,9 @@ def pair_correlation(
     for w in range(n_w):
         out = pd.DataFrame({**_window_columns(t_edges, w, time_bins), "distance": (edges[:-1] + edges[1:]) / 2,
                             "low": edges[:-1], "high": edges[1:], "pairs": observed[w].astype(int)})
-        stats = _null_columns(observed[w], null[:, w])
-        for k, v in stats.items():
-            out[k] = v
-        with np.errstate(invalid="ignore", divide="ignore"):
-            out["ratio_low"] = stats["null_low"] / stats["null"]
-            out["ratio_high"] = stats["null_high"] / stats["null"]
+        out = out.assign(**_null_columns(observed[w], null[:, w]))
+        out["ratio_low"] = out["null_low"] / out["null"]
+        out["ratio_high"] = out["null_high"] / out["null"]
         frames.append(out)
     return pd.concat(frames, ignore_index=True)
 
@@ -751,8 +750,7 @@ def population_distance(
     out["distance"] = observed
     if n_shifts:
         null = np.array([distances([f.shifted_positions(rng) for _, f in fields]) for _ in range(n_shifts)])
-        for k, v in _null_columns(observed, null).items():
-            out[k] = v
+        out = out.assign(**_null_columns(observed, null))
     return out
 
 

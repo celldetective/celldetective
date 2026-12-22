@@ -270,13 +270,17 @@ class TestContactEdgeViewer:
         qtbot.addWidget(viewer)
         viewer.canvas.canvas.draw_idle = MagicMock()
 
-        ref, neigh = (layer.filled(0) for layer in viewer.grown_masks())
+        def drawn():
+            """2 where a layer shows the mask, 1 on its edge, 0 where it is transparent."""
+            return [2 - np.minimum(im.norm(im.get_array()).filled(2), 2) for im in viewer.im_masks]
+
+        ref, neigh = drawn()
         # No edge: just the masks, untouched inside.
         assert np.array_equal(ref > 0, dummy_labels_3d[0] > 0)
         assert np.array_equal(neigh > 0, neighbor_labels_3d[0] > 0)
 
         viewer.edge_slider.setValue(-3)
-        ref, neigh = (layer.filled(0) for layer in viewer.grown_masks())
+        ref, neigh = drawn()
         # The mask stays whole, the edge lies outside it, for both populations.
         assert np.all(ref[dummy_labels_3d[0] > 0] == 2)
         assert ref[50, 62] == 1 and ref[50, 64] == 0

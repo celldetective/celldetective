@@ -31,6 +31,7 @@ from typing import List, Optional, Tuple, Sequence
 import numpy as np
 import pandas as pd
 from lifelines import KaplanMeierFitter
+from celldetective.utils.data_cleaning import collapse_pairs_by_episode, pair_keys
 
 
 def switch_to_events(
@@ -414,15 +415,9 @@ def cure_survival(x, resistant_fraction: float, rate: float) -> np.ndarray:
     return resistant_fraction + (1 - resistant_fraction) * np.exp(-rate * np.asarray(x, dtype=float))
 
 
-def _pair_keys(df: pd.DataFrame) -> List[str]:
-    """The columns telling the pairs of a pair table apart."""
-    keys = [c for c in ("position", "reference_population", "neighbor_population") if c in df.columns]
-    return keys + ["REFERENCE_ID", "NEIGHBOR_ID"]
-
-
 def _cell_keys(df: pd.DataFrame, side: str) -> List[str]:
     """The columns telling the reference (or neighbor) cells of a pair table apart."""
-    return _pair_keys(df)[:-2] + [f"{side.upper()}_ID"]
+    return pair_keys(df)[:-2] + [f"{side.upper()}_ID"]
 
 
 def share_column(time_column: str) -> Optional[str]:
@@ -498,9 +493,7 @@ def split_pairs_by_encounter(
     pandas.DataFrame
         The rows of the encounters.
     """
-    from celldetective.utils.data_cleaning import collapse_pairs_by_episode
-
-    keys = _pair_keys(pairs)
+    keys = pair_keys(pairs)
     episodes = collapse_pairs_by_episode(pairs, neighborhood, max_gap=max_gap)
     # Without any contact, the table of the episodes is empty and untyped.
     bounds = episodes[keys + ["episode", "t_start", "t_end", "left_censored", "right_censored"]].astype(
@@ -567,7 +560,7 @@ def encounter_endings(encounters: pd.DataFrame) -> pd.DataFrame:
     pandas.DataFrame
         One row per encounter.
     """
-    keys = _pair_keys(encounters) + ["ENCOUNTER_ID"]
+    keys = pair_keys(encounters) + ["ENCOUNTER_ID"]
     events = [c for c in encounters.columns if share_column(c)]
     shares = [share_column(c) for c in events if share_column(c) in encounters.columns]
     columns = ["well"] if "well" in encounters.columns else []
@@ -621,8 +614,6 @@ def _cumulative_incidences(
     the censored ones. Unlike lifelines' estimator, it takes weights and
     keeps the tied times."""
     times = np.unique(durations[causes != CENSORED])
-    if len(times) == 0:  # no end seen, in a resample of a few contacts say
-        return np.zeros((len(names), len(grid)))
     if len(times) == 0:  # no end seen, in a resample of a few contacts say
         return np.zeros((len(names), len(grid)))
     # The last of these times each row reaches (-1: none), at risk until then.

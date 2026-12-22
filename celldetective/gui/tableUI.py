@@ -55,8 +55,10 @@ from celldetective.log_manager import positionlogger
 from celldetective.utils.stats import test_2samp_generic
 from celldetective.utils.types import test_bool_array
 from celldetective.utils.data_cleaning import (
+    STATIC_COLUMNS,
     collapse_pairs_by_episode,
     collapse_trajectories_by_status,
+    neighborhood_name,
 )
 
 logger = get_logger(__name__)
@@ -1118,7 +1120,8 @@ class TableUI(CelldetectiveMainWindow):
         pairs = self.data.loc[self.data["reference_population"] == reference_population]
         # Without tracks, an ID names a different cell at each frame: a pair
         # cannot be followed from one frame to the next.
-        status = neighborhood if neighborhood.startswith("status_") else f"status_{neighborhood}"
+        neighborhood = neighborhood_name(neighborhood)
+        status = f"status_{neighborhood}"
         listed = pairs.loc[pairs[status].notna()] if status in pairs.columns else pairs
         for flag, cells in (("reference_tracked", "reference"), ("neighbors_tracked", "neighbor")):
             if flag in listed.columns and not np.any(listed[flag].astype(bool)):
@@ -1140,7 +1143,7 @@ class TableUI(CelldetectiveMainWindow):
 
         self.subtable = TableUI(
             episodes,
-            f"Contact episodes: {neighborhood.replace('status_', '')}",
+            f"Contact episodes: {neighborhood}",
             plot_mode="static",
             collapse_tracks_option=False,
         )
@@ -2163,27 +2166,7 @@ class TableUI(CelldetectiveMainWindow):
         Apply the selected projection mode to the data and show the result.
         """
 
-        self.static_columns = [
-            "well_index",
-            "well_name",
-            "pos_name",
-            "position",
-            "well",
-            "status",
-            "t0",
-            "class",
-            "cell_type",
-            "concentration",
-            "antibody",
-            "pharmaceutical_agent",
-            "TRACK_ID",
-            "position",
-            "neighbor_population",
-            "reference_population",
-            "NEIGHBOR_ID",
-            "REFERENCE_ID",
-            "FRAME",
-        ]
+        self.static_columns = [c for c in STATIC_COLUMNS if c in self.current_data.columns]
 
         if self.projection_option.isChecked():
 

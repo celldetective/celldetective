@@ -131,19 +131,7 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
         if not valid_offset:
             return False
 
-        if self.operation_layout.subtract_btn.isChecked():
-            operation = "subtract"
-        else:
-            operation = "divide"
-            clip = None
-
-        if (
-            self.operation_layout.clip_btn.isChecked()
-            and self.operation_layout.subtract_btn.isChecked()
-        ):
-            clip = True
-        else:
-            clip = False
+        operation, clip = self.operation_layout.values()
 
         self.instructions = {
             "target_channel": self.channels_cb.currentText(),

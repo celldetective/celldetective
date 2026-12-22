@@ -154,7 +154,7 @@ class TestMeasureContactIntensityAtT:
 
     def _measure(self, dist_map, border, channels=("ch0", "ch1")):
         _measure_contact_intensity_at_t(
-            0, self.dfA, self.dfA, self.dfB,
+            self.dfA, self.dfA, self.dfB,
             self.lA, self.lB,
             self.intensity, list(channels),
             dist_map, border=border,
