@@ -7,6 +7,7 @@ from typing import Optional, List, Dict, Any, Tuple
 import logging
 import numpy as np
 import inspect
+from functools import partial
 
 logger = logging.getLogger("celldetective")
 import json
@@ -197,6 +198,13 @@ class CustomRegionProps(RegionProperties):
         # Cache signature information for extra properties
         self._signature_cache = {}
 
+    def _cut_sides(self) -> tuple:
+        """Sides of the crop on the border of the image: ``((top, bottom), (left, right))``."""
+        return tuple(
+            (side.start == 0, side.stop == size)
+            for side, size in zip(self.slice, self._label_image.shape)
+        )
+
     def __getattr__(self, attr: str) -> Any:
         """
         Get attribute.
@@ -231,15 +239,16 @@ class CustomRegionProps(RegionProperties):
         if attr in self._extra_properties:
             func = self._extra_properties[attr]
             n_args = _infer_number_of_required_args(func)
+            # Cache signature inspection for performance
+            if func not in self._signature_cache:
+                self._signature_cache[func] = dict(inspect.signature(func).parameters)
+            arg_dict = self._signature_cache[func]
+            if "cut_sides" in arg_dict:
+                func = partial(func, cut_sides=self._cut_sides())
             # determine whether func requires intensity image
             if n_args == 2:
                 if self._intensity_image is not None:
                     if self._multichannel:
-                        # Cache signature inspection for performance
-                        if func not in self._signature_cache:
-                            self._signature_cache[func] = dict(inspect.signature(func).parameters)
-                        arg_dict = self._signature_cache[func]
-                        
                         if (
                             self._channel_name_to_idx is not None
                             and "target_channel" in arg_dict

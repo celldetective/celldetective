@@ -143,6 +143,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rescale the pixels inside the cells: a circle or a ring mixed corrected and raw pixels.
 - `intensity_radial_gradient` gives NaN for a mask whose pixels are all at its edge, such as a
   single pixel, instead of stopping the measurement of the position.
+- `intensity_radial_gradient` and `intensity_center_of_mass_displacement_edge` count the sides
+  of a cell that touch its bounding box as edges, except where the border of the image cuts the
+  cell. They were ignored, which changed the values, and at times the sign of the gradient,
+  mostly for small or straight-sided cells. Measure again to update these columns.
 - Preprocessing:
   - a cancelled or failed correction no longer leaves a truncated `Corrected_`
     stack, nor loses the previous one: every stack is written through a temporary
