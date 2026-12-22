@@ -6,6 +6,7 @@ from PyQt5.QtWidgets import QMessageBox
 
 from PyQt5.QtGui import QIntValidator
 
+from celldetective.gui.base.utils import disconnect_slots
 from celldetective.gui.layouts.model_fit_layout import BackgroundFitCorrectionLayout
 from celldetective import get_logger
 
@@ -51,7 +52,7 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
         ]
         self.threshold_le.setValidator(QIntValidator())
 
-        self.threshold_viewer_btn.disconnect()
+        disconnect_slots(self.threshold_viewer_btn.clicked)
         self.threshold_viewer_btn.clicked.connect(self.set_distance_graphically)
 
         self.corrected_stack_viewer.hide()
