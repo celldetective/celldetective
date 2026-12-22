@@ -605,3 +605,118 @@ class TestIntegration:
         assert survival.cbs[2].currentText() == "t_death"
 
         survival.close()
+
+
+# =============================================================================
+# SURVIVAL AGAINST A CONTACT EXPOSURE
+# =============================================================================
+
+
+@pytest.fixture(scope="module")
+def contact_experiment(tmp_path_factory):
+    """Targets killed by their contacts, with a contact neighborhood."""
+    from celldetective.utils.synthetic_interactions import simulate_interactions
+    from tests import test_interactions as ti
+
+    shape = (320, 320)
+    sim = simulate_interactions(shape=shape, n_frames=60, n_targets=16, n_effectors=16, seed=0,
+                                death_probability=0.08)
+    pos = ti.write_position(tmp_path_factory.mktemp("survival") / "Exp", sim)
+    ti.compute_contact_neighborhood_at_position(
+        pos, distance=0, population=["targets", "effectors"], img_shape=shape, theta_dist=0,
+        return_tables=False, clear_neigh=True, neighborhood_kwargs=ti.kwargs(),
+    )
+    from celldetective.relative_measurements import measure_pair_signals_at_position
+
+    nb = "neighborhood_(targets-effectors)_contact_0_px"
+    pairs = measure_pair_signals_at_position(
+        pos, {"reference": "targets", "neighbor": "effectors", "type": "contact", "distance": 0, "description": nb}
+    )
+    pairs.to_csv(os.path.join(pos, "output", "tables", "trajectories_pairs.csv"), index=False)
+    return os.path.dirname(os.path.dirname(os.path.dirname(pos))) + os.sep
+
+
+def test_survival_against_the_time_in_contact(qtbot, mock_parent_window, contact_experiment):
+    from celldetective.gui.survival_ui import ConfigSurvival
+
+    mock_parent_window.exp_dir = contact_experiment
+    mock_parent_window.parent_window.wells = ["W1"]
+    survival = ConfigSurvival(parent_window=mock_parent_window)
+    qtbot.addWidget(survival)
+    survival.cbs[0].setCurrentText("targets")
+    clocks = [survival.clock_cb.itemText(i) for i in range(survival.clock_cb.count())]
+    nb = "neighborhood_(targets-effectors)_contact_0_px"
+    assert clocks == ["time", f"time in contact: {nb}", f"neighbors x time: {nb}"]
+    survival.cbs[2].setCurrentText("t_death")
+    survival.clock_cb.setCurrentText(f"time in contact: {nb}")
+
+    with patch("celldetective.gui.survival_ui.SurvivalPlotWidget") as plot:
+        survival.process_survival()
+    assert plot.called
+    assert survival.clock_label == "time in contact [min]"
+    km = survival.df_pos_info["survival_fit"].dropna().iloc[0]
+    # A cell is in contact for at most as long as it is followed.
+    by_time = survival.df.groupby("TRACK_ID")["FRAME"].size().max() * survival.FrameToMin
+    assert 0 < km.durations.max() <= by_time
+    assert km.event_observed.sum() > 0
+    survival.close()
+
+
+def test_encounters_are_a_population(qtbot, mock_parent_window, contact_experiment):
+    from celldetective.gui.survival_ui import ConfigSurvival
+
+    mock_parent_window.exp_dir = contact_experiment
+    mock_parent_window.parent_window.wells = ["W1"]
+    survival = ConfigSurvival(parent_window=mock_parent_window)
+    qtbot.addWidget(survival)
+    shown = {}
+    survival.show_table = lambda df, title: shown.setdefault("table", df)
+    survival.show_figure = lambda fig, title: shown.setdefault("figure", fig)
+    populations = [survival.cbs[0].itemText(i) for i in range(survival.cbs[0].count())]
+    assert "targets-effectors encounters (contact_0_px)" in populations
+    survival.cbs[0].setCurrentText("targets-effectors encounters (contact_0_px)")
+    # By default, how long the contacts last; the pair population has no other clock.
+    assert survival.cbs[1].currentText() == "t_encounter"
+    assert survival.cbs[2].currentText() == "t_separation"
+    assert not survival.encounter_options.isHidden() and not survival.clock_cb.isEnabled()
+
+    with patch("celldetective.gui.survival_ui.SurvivalPlotWidget") as plot:
+        survival.process_survival()
+    assert plot.called
+    assert survival.df_well_info["survival_fit"].notna().all()
+    endings = shown["table"]
+    # The targets die from their contacts: some contacts end with a death.
+    assert {"reference death", "detached"} <= set(endings["cause"])
+    assert (endings["duration"] > 0).all() and (endings["t_encounter"] >= 0).all()
+    assert len(shown["figure"].axes) == 1
+
+    # The survival of the targets in contact, from the start of each encounter.
+    shown.clear()
+    survival.cbs[2].setCurrentText("reference_t_death")
+    with patch("celldetective.gui.survival_ui.SurvivalPlotWidget"):
+        survival.process_survival()
+    km = survival.df_well_info["survival_fit"].iloc[0]
+    # Encounters with an already dead target are left out.
+    assert len(km.durations) <= len(endings) and 0 < km.event_observed.sum() < len(km.durations)
+    assert not shown  # the causes are those of the end of the contacts
+
+    # Split between the effectors present, the deaths count once in all.
+    survival.split_shared_check.setChecked(True)
+    with patch("celldetective.gui.survival_ui.SurvivalPlotWidget"):
+        survival.process_survival()
+    split = survival.df_well_info["survival_fit"].iloc[0]
+    # At most one death per target (less when its share in an encounter
+    # whose start is unknown is left out), and no more than without the split.
+    deaths = survival.df.groupby(["REFERENCE_ID"])["reference_class_death"].min().eq(0).sum()
+    split_deaths = (split.weights * split.event_observed).sum()
+    assert split_deaths <= deaths + 1e-9 and split_deaths <= km.event_observed.sum() + 1e-9
+    survival.close()
+
+
+def test_pairs_and_populations_without_neighborhood_offer_only_time(qtbot, mock_parent_with_tables):
+    from celldetective.gui.survival_ui import ConfigSurvival
+
+    survival = ConfigSurvival(parent_window=mock_parent_with_tables)
+    qtbot.addWidget(survival)
+    assert survival.clock_cb.count() == 1 and not survival.clock_cb.isEnabled()
+    survival.close()

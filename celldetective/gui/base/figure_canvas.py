@@ -2,6 +2,7 @@ from typing import Optional
 
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
+from matplotlib.layout_engine import ConstrainedLayoutEngine
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QCloseEvent, QResizeEvent
 from PyQt5.QtWidgets import QVBoxLayout
@@ -292,7 +293,9 @@ class FigureCanvas(CelldetectiveWidget):
                         manual_layout = True
                         break
 
-            if not manual_layout:
+            # A constrained figure lays itself out at each draw: tight_layout
+            # would replace its engine for good.
+            if not manual_layout and not isinstance(self.fig.get_layout_engine(), ConstrainedLayoutEngine):
                 self.fig.tight_layout()
         except Exception as e:
             logger.debug(f"tight_layout failed on resize: {e}")

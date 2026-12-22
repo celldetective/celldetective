@@ -1,7 +1,10 @@
 from typing import Optional
 
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QSpinBox,
+    QWidget,
     QLineEdit,
     QVBoxLayout,
     QLabel,
@@ -32,16 +35,82 @@ plt.rcParams["svg.fonttype"] = "none"
 from glob import glob
 from celldetective import get_logger
 from celldetective.gui.base.components import CelldetectiveWidget
+from celldetective.gui.gui_utils import ResultWindows, labeled_row, path_name, style_axes
 from matplotlib import colormaps
-from celldetective.events import compute_survival
+from celldetective.events import OTHERS_SHARE, compute_survival
+from celldetective.gui.base.styles import CELLDETECTIVE_BLUE, DANGER_COLOR, MUTED_INK
+from celldetective.hazard import neighborhood_name, neighborhoods_of
 from celldetective.relative_measurements import expand_pair_table
 import matplotlib.cm
 from celldetective.neighborhood import extract_neighborhood_in_pair_table
 
 logger = get_logger(__name__)
 
+# The clocks a survival can be measured against besides time, for each
+# neighborhood: what each frame adds to the clock (see contact_exposure).
+_CONTACT_CLOCKS = {
+    "time in contact": "in_contact",
+    "neighbors x time": "n_neighbors",
+}
+# The pair populations split by encounter, one unit per contact episode.
+_ENCOUNTERS = "encounters"
 
-class ConfigSurvival(CelldetectiveWidget):
+
+def _short_neighborhood(neighborhood: str) -> str:
+    """``contact_3_px`` from ``neighborhood_(targets-effectors)_contact_3_px``."""
+    name = neighborhood[len("neighborhood_"):] if neighborhood.startswith("neighborhood_") else neighborhood
+    if name.startswith("(") and ")_" in name:
+        return name.split(")_", 1)[1]
+    return name[len("self_"):] if name.startswith("self_") else name
+
+
+def _cause_color(cause: str) -> str:
+    if cause.startswith("reference"):
+        return DANGER_COLOR
+    if cause.startswith("neighbor"):
+        return CELLDETECTIVE_BLUE
+    return MUTED_INK
+
+
+def contact_ending_plot(endings: pd.DataFrame, FrameToMin: float, split_shared: bool = False):
+    """How the encounters end (see `celldetective.events.encounter_endings`):
+    for each well, the fraction of contacts still going on against their
+    duration, and the cumulative incidence of each cause of their end (the
+    fraction of contacts it has ended by then, the other causes competing),
+    with its 95% band. At each duration the curves sum to 1. With
+    ``split_shared``, an event shared between encounters is credited to each
+    by its share (see `celldetective.events.split_shared_events`)."""
+    from celldetective.events import fit_contact_survival, split_shared_events
+
+    wells = list(dict.fromkeys(endings["well"])) if "well" in endings.columns else [None]
+    fig, axes = plt.subplots(1, len(wells), figsize=(4.6 * len(wells) + 1.6, 3.4), layout="constrained",
+                             sharey=True, squeeze=False)
+    for ax, well in zip(axes[0], wells):
+        group = endings if well is None else endings[endings["well"] == well]
+        km, incidences = fit_contact_survival(group, FrameToMin, split_shared=split_shared)
+        # A share of an event counts as such.
+        credited = split_shared_events(group, split_shared).groupby("cause")["weight"].sum()
+        survival = km.survival_function_.iloc[:, 0]
+        ax.step(survival.index, survival.to_numpy(), where="post", color="black", lw=1.5,
+                label="still in contact")
+        for cause, incidence in incidences.items():
+            color = _cause_color(cause)
+            n = credited[cause]
+            ax.step(incidence.index, incidence["incidence"], where="post", color=color, lw=2,
+                    ls=":" if cause.endswith(OTHERS_SHARE) else "-", label=f"{cause} (n={n:.3g})")
+            ax.fill_between(incidence.index, incidence["ci_lower"], incidence["ci_upper"], step="post",
+                            color=color, alpha=0.12, lw=0)
+        censored = int((group["ended"] == 0).sum())
+        title = "all wells" if well is None else path_name(well)
+        ax.set_title(f"{title}: {len(group)} contacts, {censored} censored", fontsize=9, loc="left")
+        ax.set(xlabel="contact duration [min]", ylim=(0, 1.02))
+        style_axes(ax)
+    axes[0, 0].set_ylabel("fraction of contacts")
+    axes[0, -1].legend(loc="upper left", bbox_to_anchor=(1.02, 1), frameon=False, fontsize=8)
+    return fig
+
+
+class ConfigSurvival(ResultWindows, CelldetectiveWidget):
     """
     UI to set survival instructions.
 
@@ -124,8 +193,18 @@ class ConfigSurvival(CelldetectiveWidget):
         )
         main_layout.addWidget(panel_title, alignment=Qt.AlignCenter)
 
+        # Filled by the choice of the population, made below.
+        self.clock_cb = QComboBox()
+        self.window_sb = QSpinBox()
+        self.window_sb.setRange(0, 1000)
+        self.window_sb.setValue(3)
+        self.encounter_options = QWidget()
+        self.split_shared_check = QCheckBox("split shared events")
+
         pops = []
         self.cols_per_pop = {}
+        # The pair populations split by encounter: their pair and neighborhood.
+        self.encounter_populations = {}
         for population in self.parent_window.parent_window.populations:
             tables = glob(
                 self.exp_dir
@@ -149,8 +228,13 @@ class ConfigSurvival(CelldetectiveWidget):
                     if "_self_" in neigh_pairs[k]:
                         neigh_pairs[k] = "-".join([population, population])
                 pops.extend(neigh_pairs)
+                for pair, column in zip(neigh_pairs, neigh_cols):
+                    neighborhood = neighborhood_name(column)
+                    label = f"{pair} {_ENCOUNTERS} ({_short_neighborhood(neighborhood)})"
+                    self.encounter_populations[label] = (pair, neighborhood)
 
                 self.cols_per_pop.update({population: cols})
+        pops.extend(self.encounter_populations)
 
         labels = [
             QLabel("population: "),
@@ -201,6 +285,36 @@ class ConfigSurvival(CelldetectiveWidget):
         time_cut_layout.addWidget(self.query_time_cut, 66)
         main_layout.addLayout(time_cut_layout)
 
+        clock_tip = (
+            "The clock of the survival. time: the time since the reference.\n"
+            "time in contact: only the time the cell spends with at least one neighbor of\n"
+            "the neighborhood counts, so that a cell seldom touched is not mistaken for a\n"
+            "resistant one; a plateau then means cells that resist the contacts.\n"
+            "neighbors x time: each neighbor counts, two at once count double.\n"
+            "Offered for the neighborhoods computed for a single population."
+        )
+        main_layout.addLayout(labeled_row("survival\nagainst: ", self.clock_cb, clock_tip))
+
+        encounter_layout = QVBoxLayout(self.encounter_options)
+        encounter_layout.setContentsMargins(0, 0, 0, 0)
+        window_tip = (
+            "An event of a cell (its death, say) belongs to an encounter when it happens\n"
+            "during the contact or within this many frames after it: a death can be seen\n"
+            "some frames after the lethal hit, once the cells have parted."
+        )
+        encounter_layout.addLayout(labeled_row("event window\n[frames]: ", self.window_sb, window_tip))
+        self.split_shared_check.setToolTip(
+            "When an event of a cell belongs to several encounters (a target dying in\n"
+            "contact with two effectors, an effector dying or dividing while touching two\n"
+            "targets...), credit each with its share of it, 1 / their number, the rest\n"
+            "counting as censored: each event then counts once in all. It applies to any\n"
+            "event of the reference or neighbor cells, as the time of interest and as a\n"
+            "cause of the end of the contacts. Unchecked, each encounter is credited with\n"
+            "the whole event."
+        )
+        encounter_layout.addWidget(self.split_shared_check)
+        main_layout.addWidget(self.encounter_options)
+
         self.set_classes_and_times()
         self.cbs[1].setCurrentText("t_firstdetection")
 
@@ -232,6 +346,10 @@ class ConfigSurvival(CelldetectiveWidget):
         # Look for all classes and times
         self.neighborhood_keys = None
         self.population = self.cbs[0].currentText()
+        # A pair population split by encounter: the pairs of its neighborhood.
+        self.encounter_neighborhood = None
+        if self.population in self.encounter_populations:
+            self.population, self.encounter_neighborhood = self.encounter_populations[self.population]
         pop_split = self.population.split("-")
 
         if len(pop_split) == 2:
@@ -293,6 +411,8 @@ class ConfigSurvival(CelldetectiveWidget):
             time_cols_pairs = list(self.cols_pairs[time_idx])
 
             time_columns = time_cols_ref + time_cols_neigh + time_cols_pairs
+            if self.encounter_neighborhood is not None:
+                time_columns += ["t_encounter", "t_separation"]
 
         else:
             self.all_columns = self.cols_per_pop[self.population]
@@ -313,6 +433,21 @@ class ConfigSurvival(CelldetectiveWidget):
 
         self.cbs[2].clear()
         self.cbs[2].addItems(np.unique(self.cb_options[2] + time_columns))
+        if self.encounter_neighborhood is not None:
+            # By default, how long the contacts last.
+            self.cbs[1].setCurrentText("t_encounter")
+            self.cbs[2].setCurrentText("t_separation")
+
+        # A contact exposure is a clock of single cells with a neighborhood.
+        self.clock_cb.clear()
+        self.clock_cb.addItem("time")
+        if self.neighborhood_keys is None:
+            self.clock_cb.addItems(
+                [f"{clock}: {n}" for n in neighborhoods_of(self.all_columns) for clock in _CONTACT_CLOCKS]
+            )
+        self.clock_cb.setEnabled(self.clock_cb.count() > 1)
+        self.encounter_options.setVisible(self.encounter_neighborhood is not None)
+        self.adjustSize()
 
     def process_survival(self):
         """
@@ -338,6 +473,7 @@ class ConfigSurvival(CelldetectiveWidget):
         # read instructions from combobox options
         self.load_available_tables_local()
         if self.df is not None:
+            self.set_clock()
 
             try:
                 query_text = self.query_le.text()
@@ -374,6 +510,8 @@ class ConfigSurvival(CelldetectiveWidget):
                 2
             ].currentText() in list(self.df.columns):
                 self.compute_survival_functions()
+                if self.encounter_neighborhood is not None and self.time_of_interest == "t_separation":
+                    self.show_encounter_endings()
             else:
                 generic_message(
                     "The class and/or event time of interest is not found in the dataframe..."
@@ -387,6 +525,8 @@ class ConfigSurvival(CelldetectiveWidget):
                     df_pos_info=self.df_pos_info,
                     df_well_info=self.df_well_info,
                     title="plot survivals",
+                    clock_label=self.clock_label,
+                    clock_max=self.clock_max,
                 )
                 self.plot_window.show()
             else:
@@ -394,6 +534,45 @@ class ConfigSurvival(CelldetectiveWidget):
                     "No survival function was successfully computed...\nCheck your parameter choice."
                 )
                 return None
+
+    def set_clock(self):
+        """
+        Write the exposure column of the chosen clock in the table, with the
+        label and the end of the axis of the survival plot.
+        """
+        self.exposure = None
+        self.clock_label = "time [min]"
+        self.clock_max = (self.df["FRAME"].max() + 2) * self.FrameToMin
+        choice = self.clock_cb.currentText()
+        if self.encounter_neighborhood is not None:
+            self.clock_label = "time since the encounter [min]"
+            return
+        if ": " not in choice:
+            return
+        from celldetective.hazard import contact_exposure
+
+        clock, neighborhood = choice.split(": ", 1)
+        self.exposure = "_survival_exposure"
+        self.df[self.exposure] = contact_exposure(self.df, neighborhood, _CONTACT_CLOCKS[clock])
+        self.clock_label = f"{clock} [min]"
+        # Neighbors x time can outgrow time.
+        peak = self.df.groupby(["position", "TRACK_ID"])[self.exposure].sum().max()
+        self.clock_max = max(self.clock_max, (peak + 2) * self.FrameToMin)
+
+    def show_encounter_endings(self):
+        """
+        How the encounters end, from their start: a table of the encounters
+        with their duration and cause, and the cumulative incidence of each
+        cause (a cell's event, or the cells parting).
+        """
+        from celldetective.events import encounter_endings
+
+        endings = encounter_endings(self.df)
+        if endings.empty:
+            return
+        self.show_table(endings, f"Encounters: {self.encounter_neighborhood}")
+        figure = contact_ending_plot(endings, self.FrameToMin, split_shared=self.split_shared_check.isChecked())
+        self.show_figure(figure, "How the encounters end")
 
     def load_available_tables_local(self):
         """
@@ -429,13 +608,24 @@ class ConfigSurvival(CelldetectiveWidget):
             if not self.neighborhood_keys:
                 logger.warning("No neighborhood key found for this pair population; skipping neighborhood extraction.")
             else:
+                # The encounters need the frames out of contact too, to see
+                # when a contact ends.
+                encounters = self.encounter_neighborhood
+                if encounters is not None and f"status_{encounters}" not in self.df.columns:
+                    generic_message(f"The pairs of {encounters} were not measured.")
+                    self.df = None
+                    return None
                 self.df = extract_neighborhood_in_pair_table(
                     self.df,
                     reference_population=self.population_reference,
                     neighbor_population=self.population_neigh,
-                    neighborhood_key=self.neighborhood_keys[0],
-                    contact_only=True,
+                    neighborhood_key=encounters or self.neighborhood_keys[0],
+                    contact_only=encounters is None,
                 )
+                if encounters is not None:
+                    from celldetective.events import split_pairs_by_encounter
+
+                    self.df = split_pairs_by_encounter(self.df, encounters, window=self.window_sb.value())
 
     def compute_survival_functions(self):
         """
@@ -457,43 +647,33 @@ class ConfigSurvival(CelldetectiveWidget):
         except Exception as e:
             logger.debug(f"Cut time parsing error: {e}")
 
-        pairs = False
-        if self.neighborhood_keys is not None:
-            pairs = True
+        from celldetective.events import share_column
 
-        # Per position survival
-        for block, movie_group in self.df.groupby(["well", "position"]):
-            logger.debug(f"Processing block: {block}")
-            ks = compute_survival(
-                movie_group,
-                self.class_of_interest,
-                self.cbs[2].currentText(),
-                t_reference=self.cbs[1].currentText(),
-                FrameToMin=self.FrameToMin,
-                cut_observation_time=cut_observation_time,
-                pairs=pairs,
-            )
-            logger.debug(f"Survival fit result: {ks}")
-            if ks is not None:
-                self.df_pos_info.loc[
-                    self.df_pos_info["pos_path"] == block[1], "survival_fit"
-                ] = ks
+        # The share of the event each encounter is credited with, when split.
+        share = None
+        if self.encounter_neighborhood is not None and self.split_shared_check.isChecked():
+            share = share_column(self.cbs[2].currentText())
+            if share not in self.df.columns:
+                share = None
+        options = dict(
+            t_reference=self.cbs[1].currentText(),
+            FrameToMin=self.FrameToMin,
+            cut_observation_time=cut_observation_time,
+            pairs=self.neighborhood_keys is not None,
+            exposure=self.exposure,
+            share=share,
+        )
 
-        # Per well survival
-        for well, well_group in self.df.groupby("well"):
-            ks = compute_survival(
-                well_group,
-                self.class_of_interest,
-                self.cbs[2].currentText(),
-                t_reference=self.cbs[1].currentText(),
-                FrameToMin=self.FrameToMin,
-                cut_observation_time=cut_observation_time,
-                pairs=pairs,
-            )
-            if ks is not None:
-                self.df_well_info.loc[
-                    self.df_well_info["well_path"] == well, "survival_fit"
-                ] = ks
+        # Per position, then per well survival
+        for info, column, key in (
+            (self.df_pos_info, "pos_path", "position"),
+            (self.df_well_info, "well_path", "well"),
+        ):
+            for block, group in self.df.groupby(key):
+                ks = compute_survival(group, self.class_of_interest, self.cbs[2].currentText(), **options)
+                logger.debug(f"Survival fit of {block}: {ks}")
+                if ks is not None:
+                    info.loc[info[column] == block, "survival_fit"] = ks
 
         self.df_pos_info.loc[:, "select"] = True
         self.df_well_info.loc[:, "select"] = True

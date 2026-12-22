@@ -1408,3 +1408,83 @@ class ChannelChoice(CelldetectiveWidget):
         self.parent_window.list_widget.addItems([filtername])
         self.close()
 
+
+
+def labeled_row(label: str, widget, tooltip: Optional[str] = None) -> QHBoxLayout:
+    """A settings row: the label on a third of the width, the widget on the rest."""
+    row = QHBoxLayout()
+    lbl = QLabel(label)
+    if tooltip:
+        lbl.setToolTip(tooltip)
+        widget.setToolTip(tooltip)
+    row.addWidget(lbl, 33)
+    row.addWidget(widget, 66)
+    return row
+
+
+def style_axes(ax, axis: str = "both") -> None:
+    """The look of the plots of an analysis: no top or right spine, a light grid behind the data."""
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.grid(axis=axis, color="#e6e6e6", lw=0.8)
+    ax.set_axisbelow(True)
+
+
+def path_name(path) -> str:
+    """The last component of the path of a well or a position, with or without a trailing separator."""
+    return os.path.basename(str(path).rstrip("/\\"))
+
+
+class SelectedTables:
+    """
+    The tables of a population, on the wells and positions selected in the
+    control panel. The widget needs ``exp_dir`` and ``control``, that panel.
+    """
+
+    def tables_of(self, population: str) -> List[str]:
+        from glob import glob
+
+        return glob(self.exp_dir + os.sep.join(["W*", "*", "output", "tables", f"trajectories_{population}.csv"]))
+
+    def load(self, population: str) -> Optional[pd.DataFrame]:
+        from celldetective.utils.data_loaders import load_experiment_tables
+
+        return load_experiment_tables(
+            self.exp_dir,
+            population=population,
+            well_option=self.control.well_list.getSelectedIndices(),
+            position_option=self.control.position_list.getSelectedIndices(),
+        )
+
+
+class ResultWindows:
+    """
+    Show the tables and figures of an analysis, each in its own window, kept
+    in ``self.windows`` while it is open. The widget needs ``exp_dir``, where
+    the figures are exported.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.windows = []
+
+    def _keep(self, window) -> None:
+        self.windows.append(window)
+        # A closed window must not hold on to its tables.
+        window.destroyed.connect(lambda: self.windows.remove(window))
+
+    def show_table(self, df: pd.DataFrame, title: str) -> None:
+        from celldetective.gui.tableUI import TableUI
+
+        table = TableUI(df, title, plot_mode="static", collapse_tracks_option=False)
+        table.show()
+        self._keep(table)
+
+    def show_figure(self, fig, title: str) -> None:
+        from celldetective.gui.base.figure_canvas import FigureCanvas
+
+        canvas = FigureCanvas(fig, title=title, interactive=True)
+        canvas.layout.addWidget(ExportPlotBtn(fig, export_dir=self.exp_dir), alignment=Qt.AlignRight)
+        canvas.show()
+        center_window(canvas)
+        self._keep(canvas)

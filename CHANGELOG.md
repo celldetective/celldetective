@@ -35,6 +35,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needed for the contact covariates: a single population with an event can be
   analyzed from its measurements and the conditions of its wells. The penalty is a fixed
   weight on the partial likelihood, whatever the number of cells and frames.
+  "Scan lags up to" fits the model at every lag up to a maximum and plots
+  each hazard ratio against the lag, its peak marking the delay between a
+  lethal hit and the moment the death is seen (`fit_hazard_per_lag`,
+  `peak_lag`, with `significant=True` for the peaks clearly above 1).
+  "Fit the range of delays" measures a delay that varies from cell to cell:
+  the contact averaged over the frames lo to hi before each interval, every
+  range compared by its likelihood, the best one with a 95% interval for
+  each end, a heatmap of the likelihood and a band on the lag plot
+  (`fit_delay_range`, `delay_range`).
+- Event rates by level: the hazard window can read the event rate per frame
+  at each level of each covariate (out of contact and in contact, by number
+  of neighbors, by age of the contact, by class of a measurement), absolute
+  and without a model, with the probability of the event in excess of the
+  first level, e.g. the probability that a frame of contact kills, the other
+  deaths set aside, its interval from resampling the cells
+  (`event_rates`). The counts of any neighborhood can be covariates, e.g. the
+  dead targets around a target from a target-target neighborhood split by
+  status.
+- Survival against contact exposure: the survival window can measure the
+  survival of a population with a neighborhood against the time it spends in
+  contact (or the number of neighbors times that time) instead of time, so
+  that a cell seldom touched is not mistaken for a resistant one.
+  `compute_survival` takes any per-frame column as the clock (`exposure`,
+  e.g. `contact_exposure` of `celldetective.hazard`), for cells or pairs,
+  and `fit_cure_model` fits the fraction of cells that never have the event,
+  where the curve levels off.
+- Encounters: the survival window offers each pair population split by
+  encounter, one unit per contact episode, with the times `t_encounter`
+  (the contact starts) and `t_separation` (it breaks, censored when the
+  movie cuts it). The events of the cells count for an encounter only when
+  they happen during it or within a window after it. From `t_encounter` to
+  `t_separation`, the survival is that of the contacts, with a figure of the
+  cumulative incidence of each cause of their end (an event of either cell,
+  or the cells detached), the others competing; to `reference_t_death`, that
+  of the targets while in contact (`split_pairs_by_encounter`,
+  `encounter_endings`, `fit_contact_survival`). "Split shared events"
+  credits an event of a cell in contact with several others (a target dying
+  with two effectors, an effector dividing while touching two targets) to
+  each encounter by its share (`compute_survival(..., share=...)`,
+  `fit_contact_survival(..., split_shared=True)`), so that
+  it counts once; the
+  bands of the causes come from resampling the targets.
 - `write_experiment` writes several wells of several positions each, with the
   conditions of the wells (concentrations, antibodies or any other quantity)
   in `config.ini`, so that a synthetic dose-response experiment can be
@@ -87,6 +129,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the nearest target, the mean cosine between the effectors' steps and the
   direction of that target, against the band of the shifted tracks. Both take
   time windows, to date a recruitment that starts during the movie.
+  Where the effectors are, against the same null: `nearest_target_distances`
+  (the fraction within each distance of the nearest target, G(r)),
+  `pair_correlation` (the pairs at each distance relative to shifted tracks,
+  a cross-type g(r) that shows how far an attraction reaches) and
+  `population_distance` (the sliced Wasserstein distance between the two
+  populations, frame by frame).
+- A "spatial relations" window in the Analysis tab, under "Positions": a
+  viewer of every population on one plane, frame by frame, one color each,
+  with trails, and the tests of `celldetective.attraction` between a
+  reference and a moving population, each as a table and a plot against the
+  band of shifted tracks, over the whole movie or time windows. "Separately
+  per" runs them once per condition of the wells (or per well), each against
+  its own shifted tracks, one panel per value; the arrivals show the
+  conditions side by side with the ratio of each position, the replicates
+  (`per_condition`).
 - The synthetic movie can make effectors blind to the targets: `attraction`
   is the chance that a wandering effector heads for a target (one value per
   frame for a recruitment that starts during the movie), and with `capture`

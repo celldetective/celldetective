@@ -16,10 +16,16 @@ from celldetective.hazard import (
     binned_event_fraction,
     condition_covariates,
     encode_conditions,
+    fit_hazard_per_lag,
     fit_hazard_per_neighborhood,
+    contact_exposure,
+    delay_range,
     episode_outcomes,
+    event_rates,
+    fit_delay_range,
     fit_hazard,
     neighborhood_distance,
+    peak_lag,
     time_varying_table,
 )
 from celldetective.relative_measurements import measure_pair_signals_at_position
@@ -366,12 +372,48 @@ def test_the_lag_of_the_hazard_finds_the_delay_of_the_deaths(delayed):
     """A death seen 4 frames after its lethal contact is explained by the
     contact 4 frames earlier: the hazard ratio peaks at that lag."""
     _, _, reference = delayed
-    ratios = []
-    for lag in range(9):
-        tab = time_varying_table(reference, NB, "death", lag=lag)
-        _, summary = fit_hazard(tab, ["in_contact"], penalizer=0.5)
-        ratios.append(summary.iloc[0]["hazard_ratio"])
-    assert int(np.argmax(ratios)) == 4
+    scan = fit_hazard_per_lag(reference, [NB], "death", ["in_contact"], range(9), penalizer=0.5)
+    assert list(scan["lag"]) == list(range(9))
+    peak = peak_lag(scan)
+    assert len(peak) == 1 and peak.iloc[0]["lag"] == 4
+    assert peak.iloc[0]["hazard_ratio"] == scan["hazard_ratio"].max()
+    # The peak is clearly above 1; one whose interval reaches 1 tells no delay.
+    assert peak_lag(scan, significant=True).equals(peak)
+    unclear = pd.DataFrame({"lag": [0, 1], "neighborhood": NB, "covariate": "in_contact",
+                            "hazard_ratio": [1.2, 1.5], "ci_lower": [0.8, 0.9]})
+    assert peak_lag(unclear)["lag"].item() == 1 and peak_lag(unclear, significant=True).empty
+
+
+def test_the_range_of_delays_holds_the_delay(delayed):
+    """Deaths seen 4 frames after the lethal contact: the 95% region of the
+    range of delays holds [4, 4]."""
+    _, _, reference = delayed
+    surface = fit_delay_range(reference, NB, "death", 8, penalizer=0.5)
+    assert len(surface) == 9 * 10 // 2 and surface["delta"].max() == 0
+    assert surface.set_index(["lo", "hi"]).loc[(4, 4), "in_region"]
+    best = delay_range(surface).iloc[0]
+    assert best["lo_ci_lower"] <= 4 <= best["lo_ci_upper"] and best["hi_ci_lower"] <= 4 <= best["hi_ci_upper"]
+    assert best["lo"] <= best["hi"] and best["ci_lower"] > 1
+    with pytest.raises(ValueError):
+        fit_delay_range(reference, NB, "death", 4, covariate="cumulative_contact")
+    with pytest.raises(TypeError):
+        fit_delay_range(reference, NB, "death", 4, lag=2)
+
+
+def test_a_lag_scan_over_neighborhoods_and_its_misuse(delayed):
+    _, _, reference = delayed
+    neighborhoods = [NB, NB.replace("_0_px", "_2_px")]
+    scan = fit_hazard_per_lag(reference, neighborhoods, "death", ["in_contact", "cumulative_contact"], [3, 4],
+                              penalizer=0.5)
+    assert len(scan) == 2 * 2 * 2
+    assert set(peak_lag(scan)["neighborhood"]) == set(neighborhoods)
+    assert len(peak_lag(scan, "cumulative_contact")) == 2
+    with pytest.raises(ValueError):
+        peak_lag(scan, "n_neighbors")
+    with pytest.raises(TypeError):
+        fit_hazard_per_lag(reference, [NB], "death", ["in_contact"], [0], lag=2)
+    with pytest.raises(ValueError):
+        fit_hazard_per_lag(reference, [NB], "death", ["in_contact"], [])
 
 
 def test_sensitivity_over_contact_distances(causal):
@@ -409,3 +451,72 @@ def test_episodes_from_the_pair_table_match_the_simulation(causal):
 
     outcomes = episode_outcomes(ep, reference, "death", window=10, align="start")
     assert outcomes["outcome"].sum() > 0
+
+
+def test_contact_exposure_per_frame():
+    table = pd.DataFrame({f"inclusive_count_{NB}": [0, 2, np.nan, 1], f"intermediate_count_{NB}": [0, 0.5, np.nan, 1]})
+    assert list(contact_exposure(table, NB)) == [0, 1, 0, 1]
+    assert list(contact_exposure(table, f"status_{NB}", "n_neighbors")) == [0, 2, 0, 1]
+    assert list(contact_exposure(table, NB, "weighted_neighbors")) == [0, 0.5, 0, 1]
+    with pytest.raises(ValueError):
+        contact_exposure(table, NB, "cumulative_contact")
+
+
+def test_event_rates_by_level():
+    # Cell a: 4 frames out of contact, then dies on its 2nd frame in contact;
+    # cell b: 6 frames out of contact, dies on the last; cell c: 2 in contact.
+    rows = [("a", 0, 0)] * 4 + [("a", 1, 0), ("a", 1, 1)] + [("b", 0, 0)] * 5 + [("b", 0, 1)] + [("c", 2, 0)] * 2
+    table = pd.DataFrame(rows, columns=["cell", "n_neighbors", "event"]).assign(
+        in_contact=lambda d: (d["n_neighbors"] > 0).astype(int), well=["w1"] * 6 + ["w2"] * 8
+    )
+    rates = event_rates(table, ["in_contact", "n_neighbors"], n_boot=50).set_index(["covariate", "bin"])
+    assert rates.loc[("in_contact", "0"), ["intervals", "events", "cells"]].tolist() == [10, 1, 2]
+    assert rates.loc[("in_contact", "1"), ["intervals", "events", "cells"]].tolist() == [4, 1, 2]
+    assert np.isclose(rates.loc[("in_contact", "1"), "excess"], 1 - (1 - 0.25) / (1 - 0.1))
+    assert rates.loc[("in_contact", "0"), "baseline"] and rates.loc[("in_contact", "0"), "excess"] == 0
+    assert list(rates.loc["n_neighbors"].index) == ["0", "1", "2"]
+    low, high = rates.loc[("in_contact", "1"), ["ci_lower", "ci_upper"]]
+    assert 0 < low < 0.25 < high < 1
+
+    # Another baseline, bins by edges, and per condition.
+    rates = event_rates(table, "n_neighbors", bins=[0, 1, np.inf], baseline=2, n_boot=0)
+    assert list(rates["bin"]) == ["[0, 1)", "[1, inf)"] and rates["baseline"].tolist() == [False, True]
+    assert rates["excess_ci_lower"].isna().all()
+    # Too many values for one bin each: classes of equal counts.
+    assert len(event_rates(table.assign(x=np.arange(14.0)), "x", max_levels=4, n_boot=0)) == 4
+    split = event_rates(table, "in_contact", split_by="well", n_boot=0)
+    assert set(split["condition"]) == {"well = w1", "well = w2"}
+    with pytest.raises(KeyError):
+        event_rates(table, "missing")
+    with pytest.raises(ValueError):
+        event_rates(table, "n_neighbors", baseline=7)
+
+
+def test_event_rates_out_of_the_bins():
+    long = pd.DataFrame({"cell": list("aabb"), "event": [0, 1, 0, 0], "c": [1.0, 1.0, 20.0, 20.0], "s": [0, 0, 1, 1]})
+    with pytest.raises(ValueError):
+        event_rates(long, "c", bins=[100, 200], n_boot=0)
+    # A condition without any interval in the bins is left out.
+    rates = event_rates(long, "c", bins=[10, 30], split_by="s", n_boot=0)
+    assert list(rates["condition"]) == ["s = 1"]
+
+
+def test_event_rates_tell_close_values_apart():
+    values = 1234567.0 + np.arange(40) / 50
+    long = pd.DataFrame({"cell": np.arange(40).astype(str), "event": [0, 1] * 20, "c": values})
+    assert event_rates(long, "c", bins=4, n_boot=0)["intervals"].sum() == 40
+    levels = event_rates(long.head(4), "c", n_boot=0, baseline=values[2])
+    assert levels["bin"].nunique() == 4
+    assert levels.loc[levels["baseline"], "value"].item() == values[2]
+    with pytest.raises(ValueError, match="in no bin"):
+        event_rates(long.head(4), "c", n_boot=0, baseline=0.0)
+
+
+def test_event_rates_recover_the_kill_probability(causal, null):
+    for (_, _, reference), lethal in ((causal, True), (null, False)):
+        long = time_varying_table(reference, NB, "death", duration_unit="frame")
+        contact = event_rates(long, "in_contact").set_index("bin").loc["1"]
+        if lethal:  # 0.08 per frame of contact
+            assert contact["excess_ci_lower"] < 0.08 < contact["excess_ci_upper"]
+        else:
+            assert contact["excess_ci_lower"] < 0 < contact["excess_ci_upper"]

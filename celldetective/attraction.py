@@ -19,10 +19,26 @@ tracks are blind to the targets:
     their step and the direction of the target, 0 for a blind effector. The
     same statistic on shifted tracks gives the null band.
 
-Both take ``time_bins``, to follow an attraction that builds up during the
+Where the effectors are, rather than how they move, against the same null:
+
+-   :func:`nearest_target_distances`: the fraction of effectors within each
+    distance of the nearest target, G(r).
+-   :func:`pair_correlation`: the target-effector pairs at each distance
+    relative to shifted tracks, a cross-type g(r) that tells how far an
+    attraction reaches.
+-   :func:`population_distance`: the sliced Wasserstein distance between the
+    two populations as wholes, frame by frame, for a redistribution over the
+    field rather than contacts.
+
+These count the effectors on the targets too, so a long retention raises
+them as an attraction does; :func:`arrival_test` tells the two apart.
+
+All take ``time_bins``, to follow an attraction that builds up during the
 movie (a recruitment that starts after the first kills, say): each window is
 compared with the shifted tracks over the same window, so a change of the
-effectors' motility over time is in the null as well.
+effectors' motility over time is in the null as well. :func:`per_condition`
+runs any of them once per condition of the wells (a concentration, an
+antibody), each against its own shifted tracks.
 
 An effector is in contact when its centre is within ``contact_distance`` of
 the centre of a target (take the sum of the two radii): shifted tracks have
@@ -46,7 +62,7 @@ Examples
 """
 
 import warnings
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -122,9 +138,13 @@ class _Field:
             vec[rows] = pts[k] - xy[rows]
         return dist, vec
 
+    def shifted_positions(self, rng: np.random.Generator) -> np.ndarray:
+        """Positions shifted by one random offset."""
+        return np.mod(self.xy + rng.uniform(0, self.size), self.size)
+
     def shifted(self, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:
         """Positions shifted by one random offset, and which steps crossed the wrap."""
-        xy = np.mod(self.xy + rng.uniform(0, self.size), self.size)
+        xy = self.shifted_positions(rng)
         raw = self.xy[self.end] - self.xy[self.start]
         wrapped = xy[self.end] - xy[self.start]
         return xy, np.any(np.abs(wrapped - raw) > 1e-6, axis=1)
@@ -156,7 +176,10 @@ class _Field:
 
 def _fields(targets, effectors, contact_distance, shape) -> List[Tuple[tuple, _Field]]:
     size = _field_shape(targets, effectors, shape)
-    return [(key, _Field(t, e, size, contact_distance)) for key, t, e in _groups(targets, effectors)]
+    fields = [(key, _Field(t, e, size, contact_distance)) for key, t, e in _groups(targets, effectors)]
+    if not fields:
+        raise ValueError("No position has both targets and effectors.")
+    return fields
 
 
 def shift_tracks(
@@ -214,6 +237,20 @@ def _time_edges(time_bins, fields: List[Tuple[tuple, _Field]]) -> np.ndarray:
 
 def _window_columns(edges: np.ndarray, w: int, time_bins) -> dict:
     return {} if time_bins is None else {"window_start": int(edges[w]), "window_end": int(edges[w + 1])}
+
+
+def _windows(frames: np.ndarray, t_edges: np.ndarray) -> np.ndarray:
+    """The time window of each frame, -1 outside the windows."""
+    w = np.digitize(frames, t_edges) - 1
+    return np.where((w >= 0) & (w < len(t_edges) - 1), w, -1)
+
+
+def _null_stats(null: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The mean of the null over the shifts and the ends of its 95% range."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # values no shift reaches
+        low, high = np.nanpercentile(null, [2.5, 97.5], axis=0)
+        return np.nanmean(null, axis=0), low, high
 
 
 def _p_value(observed: float, null: np.ndarray, alternative: str) -> float:
@@ -284,22 +321,21 @@ def arrival_test(
         ``time_bins``), with ``arrivals``, ``free_steps``, ``rate`` (arrivals
         per free step), ``null_rate`` (mean over the shifts) with its 95%
         range ``null_low`` / ``null_high``, ``ratio`` (``rate / null_rate``,
-        above 1 for attraction) and the permutation ``p_value``.
+        above 1 for attraction) with ``ratio_low`` / ``ratio_high`` the 95%
+        range of the null as a ratio, and the permutation ``p_value``.
     """
     if alternative not in ("greater", "less", "two-sided"):
         raise ValueError("alternative is 'greater', 'less' or 'two-sided'.")
     rng = np.random.default_rng(seed)
     fields = _fields(targets, effectors, contact_distance, shape)
-    if not fields:
-        raise ValueError("No position has both targets and effectors.")
     keys = _group_keys(targets, effectors)
     edges = _time_edges(time_bins, fields)
     n_windows = len(edges) - 1
 
     def counts(steps: Dict[str, np.ndarray]) -> np.ndarray:
         """Arrivals and free steps per time window."""
-        w = np.digitize(steps["frame"], edges) - 1
-        ok = (w >= 0) & (w < n_windows)
+        w = _windows(steps["frame"], edges)
+        ok = w >= 0
         return np.stack([np.bincount(w[ok], weights=steps["arrival"][ok], minlength=n_windows),
                          np.bincount(w[ok], minlength=n_windows)], axis=-1)
 
@@ -316,10 +352,12 @@ def arrival_test(
             rates = nul[:, 0] / nul[:, 1]
         finite = np.isfinite(rates).any()
         null_rate = float(np.nanmean(rates)) if finite else np.nan
+        low, high = np.nanpercentile(rates, [2.5, 97.5]) if finite else (np.nan, np.nan)
         return {**label, "arrivals": int(obs[0]), "free_steps": int(obs[1]), "rate": rate,
-                "null_rate": null_rate, "null_low": np.nanpercentile(rates, 2.5) if finite else np.nan,
-                "null_high": np.nanpercentile(rates, 97.5) if finite else np.nan,
+                "null_rate": null_rate, "null_low": low, "null_high": high,
                 "ratio": rate / null_rate if null_rate else np.nan,
+                "ratio_low": low / null_rate if null_rate else np.nan,
+                "ratio_high": high / null_rate if null_rate else np.nan,
                 "p_value": _p_value(rate, rates, alternative) if finite and np.isfinite(rate) else np.nan}
 
     rows = []
@@ -399,8 +437,6 @@ def approach_bias(
         border = max_distance
     edges = np.linspace(contact_distance, max_distance, bins + 1) if np.ndim(bins) == 0 else np.asarray(bins, float)
     fields = _fields(targets, effectors, contact_distance, shape)
-    if not fields:
-        raise ValueError("No position has both targets and effectors.")
     t_edges = _time_edges(time_bins, fields)
     n_b, n_w = len(edges) - 1, len(t_edges) - 1
 
@@ -409,8 +445,8 @@ def approach_bias(
         d, c, f = (np.concatenate([p[k] for p in parts]) for k in ("distance", "cos", "frame"))
         ok = np.concatenate([p["inside"] & ~p["arrival"] & (p["length"] >= min_step) for p in parts])
         b = np.digitize(d, edges) - 1
-        w = np.digitize(f, t_edges) - 1
-        ok &= np.isfinite(c) & (b >= 0) & (b < n_b) & (w >= 0) & (w < n_w)
+        w = _windows(f, t_edges)
+        ok &= np.isfinite(c) & (b >= 0) & (b < n_b) & (w >= 0)
         cell, c = w[ok] * n_b + b[ok], c[ok]
         n = np.bincount(cell, minlength=n_w * n_b)
         total = np.bincount(cell, weights=c, minlength=n_w * n_b)
@@ -425,9 +461,7 @@ def approach_bias(
     if n_shifts:
         null = np.array([binned([f.steps(*f.shifted(rng), border=border) for _, f in fields])[1]
                          for _ in range(n_shifts)])
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # bins no shift reaches
-            null_stats = (np.nanmean(null, axis=0), *np.nanpercentile(null, [2.5, 97.5], axis=0))
+        null_stats = _null_stats(null)
     frames = []
     for w in range(n_w):
         out = pd.DataFrame({**_window_columns(t_edges, w, time_bins),
@@ -438,3 +472,347 @@ def approach_bias(
         frames.append(out)
     return pd.concat(frames, ignore_index=True)
 
+
+def _null_columns(observed: np.ndarray, null: np.ndarray) -> dict:
+    """The mean of the null over the shifts and its 95% range, for each value of ``observed``."""
+    mean, low, high = _null_stats(null)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = observed / mean
+    return {"null": mean, "null_low": low, "null_high": high, "ratio": ratio}
+
+
+def nearest_target_distances(
+    targets: pd.DataFrame,
+    effectors: pd.DataFrame,
+    shape: Optional[Sequence[float]] = None,
+    bins: Union[int, Sequence[float]] = 20,
+    max_distance: Optional[float] = None,
+    n_shifts: int = 99,
+    time_bins: Optional[Union[int, Sequence[int]]] = None,
+    seed: Optional[int] = 0,
+) -> pd.DataFrame:
+    """Where the effectors are with respect to the targets: the fraction of
+    effectors within each distance of their nearest target (the nearest
+    neighbor distribution G(r) of the effectors to the targets).
+
+    Shifted tracks (:func:`shift_tracks`) give the null band: blind
+    effectors with the same motion and arrangement. A curve above the band
+    at short distances means effectors closer to targets than chance. Unlike
+    :func:`arrival_test`, every frame of an effector counts, those spent on
+    a target too: effectors that stay long on the targets they bumped into
+    raise the curve as much as attracted ones; the arrival test tells the
+    two apart.
+
+    Parameters
+    ----------
+    targets, effectors, shape
+        As in :func:`arrival_test`.
+    bins : int or sequence of float
+        Number of distances between 0 and ``max_distance``, or the
+        distances themselves.
+    max_distance : float, optional
+        The largest distance; by default the 95th percentile of the real
+        nearest distances.
+    n_shifts : int
+        Number of shifted copies of each position; 0 for no null band.
+    time_bins : int or sequence of int, optional
+        Time windows, as in :func:`arrival_test`.
+    seed : int, optional
+        Random seed of the shifts.
+
+    Returns
+    -------
+    DataFrame
+        One row per distance (and time window): ``distance``, ``n``
+        (effector frames), ``fraction`` (within that distance of a
+        target), with shifts ``null`` (mean fraction over the shifts), its
+        95% range ``null_low`` / ``null_high`` and ``ratio``
+        (``fraction / null``), pooled over the positions.
+    """
+    rng = np.random.default_rng(seed)
+    fields = _fields(targets, effectors, 0.0, shape)
+    real = np.concatenate([f.real[0] for _, f in fields])
+    if max_distance is None:
+        max_distance = float(np.nanpercentile(real[np.isfinite(real)], 95))
+    radii = np.linspace(0, max_distance, int(bins) + 1)[1:] if np.ndim(bins) == 0 else np.sort(np.asarray(bins, float))
+    t_edges = _time_edges(time_bins, fields)
+    n_w = len(t_edges) - 1
+    windows = _windows(np.concatenate([f.frame for _, f in fields]), t_edges)
+
+    def within(dist: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """The fraction of the effector frames within each distance, and their number, per window."""
+        ok = (windows >= 0) & np.isfinite(dist)
+        # The first distance reaching each effector frame, len(radii) for those beyond them all.
+        first = np.searchsorted(radii, dist[ok])
+        counts = np.bincount(windows[ok] * (len(radii) + 1) + first, minlength=n_w * (len(radii) + 1))
+        counts = counts.reshape(n_w, len(radii) + 1)
+        n = counts.sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.cumsum(counts, axis=1)[:, :-1] / n[:, None], n
+
+    fraction, n = within(real)
+    null = np.array([
+        within(np.concatenate([f.nearest(f.shifted_positions(rng))[0] for _, f in fields]))[0]
+        for _ in range(n_shifts)
+    ]) if n_shifts else None
+    frames = []
+    for w in range(n_w):
+        out = pd.DataFrame({**_window_columns(t_edges, w, time_bins), "distance": radii, "n": n[w],
+                            "fraction": fraction[w]})
+        if null is not None:
+            for k, v in _null_columns(fraction[w], null[:, w]).items():
+                out[k] = v
+        frames.append(out)
+    return pd.concat(frames, ignore_index=True)
+
+
+def _all_frames(fields: List[Tuple[tuple, _Field]]) -> np.ndarray:
+    """The frames with effectors in any of the fields, sorted."""
+    return np.array(sorted({f for _, field in fields for f in field.rows}))
+
+
+def _frame_points(field: _Field, xy: np.ndarray):
+    """The effector positions and the targets of each frame of a field."""
+    for f, rows in field.rows.items():
+        if f in field.trees and len(rows):
+            yield f, xy[rows], field.trees[f]
+
+
+def pair_correlation(
+    targets: pd.DataFrame,
+    effectors: pd.DataFrame,
+    shape: Optional[Sequence[float]] = None,
+    bins: Union[int, Sequence[float]] = 20,
+    max_distance: Optional[float] = None,
+    n_shifts: int = 99,
+    time_bins: Optional[Union[int, Sequence[int]]] = None,
+    seed: Optional[int] = 0,
+) -> pd.DataFrame:
+    """How many target-effector pairs lie at each distance, relative to
+    blind effectors: a cross-type pair correlation g(r).
+
+    The pairs of each frame are counted in rings of distance and compared
+    with the same counts for shifted tracks (:func:`shift_tracks`). The
+    ratio is 1 at the distances where effectors are where chance puts them,
+    above 1 where they gather around the targets, below where they keep
+    away; it shows how far an attraction reaches. Normalising by shifted
+    tracks rather than by a uniform density keeps the edges of the field
+    and the arrangement of the effectors (clusters, gradients) in the null.
+    Effectors on the targets count, as in :func:`nearest_target_distances`.
+
+    Parameters
+    ----------
+    targets, effectors, shape
+        As in :func:`arrival_test`.
+    bins : int or sequence of float
+        Number of rings between 0 and ``max_distance``, or their edges.
+    max_distance : float, optional
+        The outer edge of the rings; a quarter of the smaller side of the
+        field by default.
+    n_shifts : int
+        Number of shifted copies of each position.
+    time_bins : int or sequence of int, optional
+        Time windows, as in :func:`arrival_test`.
+    seed : int, optional
+        Random seed of the shifts.
+
+    Returns
+    -------
+    DataFrame
+        One row per ring (and time window): ``distance`` (its centre),
+        ``low``, ``high``, ``pairs`` (pair-frames in the ring), ``null``
+        (mean over the shifts) with its 95% range ``null_low`` /
+        ``null_high``, and ``ratio`` (``pairs / null``, the g(r)), with
+        ``ratio_low`` / ``ratio_high`` the 95% range of the null as a
+        ratio, pooled over the positions.
+    """
+    if n_shifts < 1:
+        raise ValueError("The pair correlation is relative to shifted tracks: n_shifts must be at least 1.")
+    rng = np.random.default_rng(seed)
+    fields = _fields(targets, effectors, 0.0, shape)
+    if max_distance is None:
+        max_distance = float(fields[0][1].size.min()) / 4
+    edges = np.linspace(0, max_distance, int(bins) + 1) if np.ndim(bins) == 0 else np.asarray(bins, float)
+    t_edges = _time_edges(time_bins, fields)
+    n_w = len(t_edges) - 1
+    frames = _all_frames(fields)
+    window_of = dict(zip(frames, _windows(frames, t_edges)))
+
+    def counts(positions: List[np.ndarray]) -> np.ndarray:
+        """Pair-frames in each ring, per window."""
+        out = np.zeros((n_w, len(edges) - 1))
+        for (_, field), xy in zip(fields, positions):
+            for f, points, (tree, _) in _frame_points(field, xy):
+                w = window_of[f]
+                if w >= 0:
+                    out[w] += np.diff(cKDTree(points).count_neighbors(tree, edges))
+        return out
+
+    observed = counts([f.xy for _, f in fields])
+    null = np.array([counts([f.shifted_positions(rng) for _, f in fields]) for _ in range(n_shifts)])
+    frames = []
+    for w in range(n_w):
+        out = pd.DataFrame({**_window_columns(t_edges, w, time_bins), "distance": (edges[:-1] + edges[1:]) / 2,
+                            "low": edges[:-1], "high": edges[1:], "pairs": observed[w].astype(int)})
+        stats = _null_columns(observed[w], null[:, w])
+        for k, v in stats.items():
+            out[k] = v
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out["ratio_low"] = stats["null_low"] / stats["null"]
+            out["ratio_high"] = stats["null_high"] / stats["null"]
+        frames.append(out)
+    return pd.concat(frames, ignore_index=True)
+
+
+def _projection_quantiles(points: np.ndarray, directions: np.ndarray, levels: np.ndarray) -> np.ndarray:
+    """The projections of a point cloud on each direction, sorted and read at
+    ``levels``. The mean absolute difference between those of two clouds is
+    their sliced Wasserstein distance (order 1)."""
+    return np.sort(points @ directions.T, axis=0)[(levels * len(points)).astype(int)]
+
+
+def population_distance(
+    targets: pd.DataFrame,
+    effectors: pd.DataFrame,
+    shape: Optional[Sequence[float]] = None,
+    n_shifts: int = 99,
+    n_directions: int = 32,
+    time_bins: Optional[Union[int, Sequence[int]]] = None,
+    seed: Optional[int] = 0,
+) -> pd.DataFrame:
+    """How far the effectors are, as a whole, from the targets, frame by
+    frame: the sliced Wasserstein distance between the two point clouds,
+    the average distance each effector would travel, along a direction,
+    for the effectors to be spread as the targets are.
+
+    The distance mostly reflects the layout of the two populations over the
+    field; a few effectors on the targets barely move it. Compared with
+    shifted tracks (:func:`shift_tracks`), it tells whether the effectors
+    are, as a whole, nearer to the targets than chance (below the band), as
+    when they gather in the region of the field where the targets are; the
+    curve over time shows such a redistribution build up.
+
+    Parameters
+    ----------
+    targets, effectors, shape
+        As in :func:`arrival_test`.
+    n_shifts : int
+        Number of shifted copies of each position; 0 for no null band.
+    n_directions : int
+        Directions the clouds are projected on.
+    time_bins : int or sequence of int, optional
+        Average the frames over time windows, as in :func:`arrival_test`;
+        by default one row per frame.
+    seed : int, optional
+        Random seed of the shifts.
+
+    Returns
+    -------
+    DataFrame
+        One row per frame (or time window): ``frame`` (or ``window_start``
+        and ``window_end``), ``distance`` (mean over the positions), and
+        with shifts ``null``, ``null_low``, ``null_high`` and ``ratio``
+        (``distance / null``, below 1 for effectors nearer than chance).
+    """
+    rng = np.random.default_rng(seed)
+    fields = _fields(targets, effectors, 0.0, shape)
+    angles = (np.arange(n_directions) + 0.5) * np.pi / n_directions
+    directions = np.column_stack([np.cos(angles), np.sin(angles)])
+    levels = (np.arange(100) + 0.5) / 100
+    frames = _all_frames(fields)
+    if time_bins is not None:
+        t_edges = _time_edges(time_bins, fields)
+        group = _windows(frames, t_edges)
+        n_groups = len(t_edges) - 1
+    else:
+        group = np.arange(len(frames))
+        n_groups = len(frames)
+    index = dict(zip(frames, group))
+    target_quantiles = [{f: _projection_quantiles(pts, directions, levels) for f, (_, pts) in field.trees.items()}
+                        for _, field in fields]
+
+    def distances(positions: List[np.ndarray]) -> np.ndarray:
+        """The distance of each frame, averaged over the positions and frames of a group."""
+        total, n = np.zeros(n_groups), np.zeros(n_groups)
+        for (_, field), xy, quantiles in zip(fields, positions, target_quantiles):
+            for f, points, _ in _frame_points(field, xy):
+                g = index[f]
+                if g >= 0:
+                    total[g] += np.mean(np.abs(_projection_quantiles(points, directions, levels) - quantiles[f]))
+                    n[g] += 1
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return total / n
+
+    observed = distances([f.xy for _, f in fields])
+    if time_bins is not None:
+        out = pd.DataFrame([_window_columns(t_edges, w, time_bins) for w in range(n_groups)])
+    else:
+        out = pd.DataFrame({"frame": frames})
+    out["distance"] = observed
+    if n_shifts:
+        null = np.array([distances([f.shifted_positions(rng) for _, f in fields]) for _ in range(n_shifts)])
+        for k, v in _null_columns(observed, null).items():
+            out[k] = v
+    return out
+
+
+def per_condition(
+    test: Callable[..., pd.DataFrame],
+    targets: pd.DataFrame,
+    effectors: pd.DataFrame,
+    condition: str,
+    *args,
+    **kwargs,
+) -> pd.DataFrame:
+    """Run one of the tests of this module once per value of a condition.
+
+    The condition is a column of both tables, constant over a position: a
+    condition of the wells (a concentration, an antibody), say. Each value
+    is tested on its own positions against its own shifted tracks, so the
+    bands of chance of the conditions differ as their fields do (more
+    effectors, slower ones). Compare the conditions on the values of their
+    positions, the replicates, rather than on their cells pooled.
+
+    Parameters
+    ----------
+    test : callable
+        :func:`arrival_test`, :func:`approach_bias`,
+        :func:`nearest_target_distances`, :func:`pair_correlation` or
+        :func:`population_distance`.
+    targets, effectors : DataFrame
+        The tables of all the conditions.
+    condition : str
+        The column to split by.
+    *args, **kwargs
+        The other arguments of ``test``.
+
+    Returns
+    -------
+    DataFrame
+        The results of ``test`` for each value, stacked, with a first column
+        ``condition``. The values with no effector or no target are left out.
+    """
+    for table, name in ((targets, "targets"), (effectors, "effectors")):
+        if condition not in table.columns:
+            raise KeyError(f"The {name} have no column {condition!r}.")
+    values = pd.unique(pd.concat([targets[condition], effectors[condition]]).dropna())
+    try:
+        values = sorted(values)
+    except TypeError:
+        pass
+    results = []
+    for value in values:
+        mine_t, mine_e = targets[targets[condition] == value], effectors[effectors[condition] == value]
+        if mine_t.empty or mine_e.empty:
+            logger.warning(f"{condition} = {value}: no targets or no effectors, left out.")
+            continue
+        try:
+            result = test(mine_t, mine_e, *args, **kwargs)
+        except ValueError as e:
+            logger.warning(f"{condition} = {value}: {e}")
+            continue
+        result.insert(0, "condition", value)
+        results.append(result)
+    if not results:
+        raise ValueError(f"No value of {condition!r} has both targets and effectors.")
+    return pd.concat(results, ignore_index=True)

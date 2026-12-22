@@ -102,6 +102,69 @@ def test_window_fits_every_neighborhood_and_the_episodes(window):
     assert [t for t, _ in shown["figures"]] == ["Hazard ratios", "Event after contact episodes"]
 
 
+def test_window_scans_the_lags(window):
+    w, shown = window
+    w.scan_sb.setValue(4)
+    w.run()
+    scan = dict(shown["tables"])["Lag scan of the hazard of death: targets"]
+    assert sorted(scan["lag"].unique()) == [0, 1, 2, 3, 4]
+    assert [t for t, _ in shown["figures"]] == ["Hazard ratios", "Hazard ratios by lag"]
+    fig = dict(shown["figures"])["Hazard ratios by lag"]
+    assert [ax.get_title(loc="left").split(":")[0] for ax in fig.axes] == ["in_contact", "cumulative_contact"]
+
+
+def test_window_fits_the_range_of_delays(window):
+    w, shown = window
+    assert not w.delay_range_check.isEnabled()
+    w.scan_sb.setValue(3)
+    assert w.delay_range_check.isEnabled()
+    w.delay_range_check.setChecked(True)
+    w.run()
+    ranges = dict(shown["tables"])["Range of delays of death: targets, in_contact"]
+    assert len(ranges) == 1 and 0 <= ranges.iloc[0]["lo"] <= ranges.iloc[0]["hi"] <= 3
+    assert {"Range of delays", "Hazard ratios by lag"} <= set(dict(shown["figures"]))
+
+
+def test_range_of_delays_of_a_condition_without_any_fit():
+    from celldetective.gui.hazard_ui import delay_range_plot
+    from celldetective.hazard import delay_range
+    import pandas as pd
+
+    fitted = {"condition": "c = 1", "lo": 0, "hi": 0, "hazard_ratio": 2.0, "ci_lower": 1.5, "ci_upper": 3.0, "p": 0.01,
+              "log_likelihood": -5.0, "delta": 0.0, "in_region": True}
+    empty = {**fitted, "condition": "c = 0", "hazard_ratio": np.nan, "ci_lower": np.nan, "ci_upper": np.nan,
+             "p": np.nan, "log_likelihood": np.nan, "delta": np.nan, "in_region": False}
+    surface = pd.DataFrame([empty, fitted])
+    fig = delay_range_plot(surface, delay_range(surface))
+    # The panel and its colorbar.
+    assert [ax.get_title(loc="left").split("\n")[0] for ax in fig.axes[:1]] == ["c = 1"] and len(fig.axes) == 2
+
+
+def test_window_reads_the_rates_by_level(window):
+    w, shown = window
+    covariates = [w.covariate_cb.itemText(i) for i in range(w.covariate_cb.count())]
+    # The counts of another neighborhood can enter the model.
+    assert f"inclusive_count_{NB.replace('_0_px', '_2_px')}" in covariates
+    check_only(w.covariate_cb, ["in_contact", "n_neighbors"])
+    w.rates_check.setChecked(True)
+    w.run()
+    rates = dict(shown["tables"])["Rate of death by covariate: targets"]
+    assert list(dict.fromkeys(rates["covariate"])) == ["in_contact", "n_neighbors"]
+    contact = rates[rates["covariate"] == "in_contact"].set_index("bin")
+    assert contact.loc["0", "baseline"] and contact.loc["1", "excess_ci_lower"] > 0
+    fig = dict(shown["figures"])["Rate of death by covariate"]
+    assert len(fig.axes) == 4
+
+    # Only the frames in contact, by age of the contact.
+    shown["tables"].clear()
+    check_only(w.covariate_cb, ["ongoing_contact"])
+    w.interval_query_le.setText("in_contact == 1")
+    w.levels_sb.setValue(3)
+    w.run()
+    rates = dict(shown["tables"])["Rate of death by covariate: targets"]
+    assert len(rates) == 3 and rates["bin"].str.startswith("[").all()
+
+
 @pytest.fixture(scope="module")
 def dose_experiment(tmp_path_factory):
     """Two wells, without and with the antibody: the same contacts, lethal
@@ -227,3 +290,16 @@ def test_table_ui_collapses_pairs_into_episodes(qtbot, experiment):
         .sort_values(["REFERENCE_ID", "t_start"])["duration"].to_numpy(),
     )
     table.subtable.close()
+
+
+def test_the_rates_by_condition(dose_window):
+    # Contacts only kill with the antibody.
+    w, shown = dose_window
+    check_only(w.covariate_cb, ["in_contact"])
+    w.split_cb.setCurrentText("antibodies")
+    w.rates_check.setChecked(True)
+    w.run()
+    rates = dict(shown["tables"])["Rate of death by covariate: targets"]
+    contact = rates[rates["bin"] == "1"].set_index("condition")
+    assert contact.loc["antibodies = none", "excess_ci_lower"] < 0 < contact.loc["antibodies = none", "excess_ci_upper"]
+    assert contact.loc["antibodies = bsAb", "excess_ci_lower"] > 0

@@ -427,3 +427,21 @@ def safe_log(array: Union[int, float, List, np.ndarray]) -> Union[float, np.ndar
     result = np.where(array > 0, np.log10(array), np.nan)
 
     return result.item() if np.isscalar(array) else result
+
+
+def wilson_interval(k, n, z: float = 1.959964):
+    """
+    The Wilson 95% interval of a fraction of ``k`` events out of ``n``
+    trials (arrays work), NaN where ``n`` is 0.
+
+    Returns
+    -------
+    tuple
+        The lower and upper bounds.
+    """
+    k, n = np.asarray(k, dtype=float), np.asarray(n, dtype=float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p = k / n
+        centre = (p + z**2 / (2 * n)) / (1 + z**2 / n)
+        half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
+    return np.clip(centre - half, 0, 1), np.clip(centre + half, 0, 1)

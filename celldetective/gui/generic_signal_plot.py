@@ -1085,7 +1085,8 @@ class GenericSignalPlotWidget(CelldetectiveWidget):
 
 class SurvivalPlotWidget(GenericSignalPlotWidget):
 
-    def __init__(self, *args: Any, **kwargs: Any):
+    def __init__(self, *args: Any, clock_label: str = "time [min]", clock_max: float,
+                 **kwargs: Any):
         """
         Initialize the SurvivalPlotWidget.
 
@@ -1093,10 +1094,16 @@ class SurvivalPlotWidget(GenericSignalPlotWidget):
         ----------
         *args : tuple
             Positional arguments passed to GenericSignalPlotWidget.
+        clock_label : str, optional
+            The label of the clock of the survival: time, or a contact exposure.
+        clock_max : float
+            The end of the clock axis.
         **kwargs : dict
             Keyword arguments passed to GenericSignalPlotWidget.
         """
 
+        self.clock_label = clock_label
+        self.clock_max = clock_max
         super(SurvivalPlotWidget, self).__init__(*args, **kwargs)
         self.cell_lines_btn.hide()
         self.class_selection_widget.hide()
@@ -1135,18 +1142,15 @@ class SurvivalPlotWidget(GenericSignalPlotWidget):
         self.ax.plot([], [])
 
         # Labels
-        self.ax.set_xlabel("time [min]")
+        self.ax.set_xlabel(self.clock_label)
         self.ax.set_ylabel("survival")
 
         # Spines
         self.ax.spines["top"].set_visible(False)
         self.ax.spines["right"].set_visible(False)
 
-        # Lims
-        self.ax.set_xlim(
-            0 * self.parent_window.FrameToMin,
-            (self.df["FRAME"].max() + 2) * self.parent_window.FrameToMin,
-        )
+        # Lims: time, or a contact exposure that can outgrow it
+        self.ax.set_xlim(0, self.clock_max)
         if is_log == "log":
             ymin = 0.1
         else:
@@ -1341,7 +1345,7 @@ class SurvivalPlotWidget(GenericSignalPlotWidget):
                 legend=legend,
                 color=color,
                 label=label,
-                xlabel="timeline [min]",
+                xlabel=self.clock_label,
             )
 
     def set_table_options(self) -> None:
@@ -1363,12 +1367,8 @@ class SurvivalPlotWidget(GenericSignalPlotWidget):
         self.single_timepoint_rb.toggled.connect(self.activate_sliders)
 
         self.single_timepoint_slider = QLabeledSlider()
-        self.single_timepoint_slider.setRange(
-            0, int(self.df["FRAME"].max() * self.parent_window.FrameToMin)
-        )
-        self.single_timepoint_slider.setValue(
-            int(self.df["FRAME"].max() * self.parent_window.FrameToMin)
-        )
+        self.single_timepoint_slider.setRange(0, int(self.clock_max))
+        self.single_timepoint_slider.setValue(int(self.clock_max))
 
         self.ec_slider = QLabeledSlider()
         self.ec_slider.setRange(0, 100)

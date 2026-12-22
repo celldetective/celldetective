@@ -7,7 +7,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from celldetective.attraction import approach_bias, arrival_test, shift_tracks
+from celldetective.attraction import (
+    approach_bias,
+    arrival_test,
+    nearest_target_distances,
+    pair_correlation,
+    per_condition,
+    population_distance,
+    shift_tracks,
+)
 from celldetective.utils.synthetic_interactions import simulate_interactions
 
 # Blind effectors dock to the targets they bump into, from 21 px between
@@ -125,3 +133,69 @@ def test_shift_tracks_keeps_the_motion(attracted):
     for (_, before), (_, after) in zip(original.groupby("position"), shifted.groupby("position")):
         offset = np.mod(after[xy].to_numpy() - before[xy].to_numpy(), [SIZE[1], SIZE[0]])
         assert np.ptp(offset, axis=0).max() < 1e-4
+
+
+def test_nearest_target_distances_place_attracted_effectors_closer(attracted, blind):
+    near = nearest_target_distances(*attracted, shape=SIZE, bins=[CONTACT + 9], n_shifts=49).iloc[0]
+    assert near["fraction"] > near["null_high"] and near["ratio"] > 1.4
+    # Blind effectors are where chance puts them, beyond the size of the cells.
+    far = nearest_target_distances(*blind, shape=SIZE, bins=[CONTACT + 9, 40], n_shifts=49)
+    assert ((far["fraction"] >= far["null_low"] - 0.02) & (far["fraction"] <= far["null_high"] + 0.02)).all()
+    # The fraction grows with the distance, up to all the effectors.
+    curve = nearest_target_distances(*attracted, shape=SIZE, bins=5, max_distance=200, n_shifts=0)
+    assert curve["fraction"].is_monotonic_increasing and curve["fraction"].iloc[-1] == 1
+    assert "null" not in curve.columns
+
+
+def test_pair_correlation_shows_how_far_effectors_gather(attracted, blind):
+    rings = [0, CONTACT - 6, CONTACT + 9, 60, 90]
+    gathered = pair_correlation(*attracted, shape=SIZE, bins=rings, n_shifts=49).set_index("low")
+    assert gathered.loc[CONTACT - 6, "ratio"] > 1.5 * gathered.loc[CONTACT - 6, "ratio_high"]
+    chance = pair_correlation(*blind, shape=SIZE, bins=rings, n_shifts=49).set_index("low")
+    assert abs(chance.loc[60, "ratio"] - 1) < 0.2
+    # Cells do not overlap: no pair closer than the sum of the radii.
+    assert gathered.loc[0, "pairs"] == 0
+    windows = pair_correlation(*attracted, shape=SIZE, bins=3, n_shifts=5, time_bins=2)
+    assert len(windows) == 6 and {"window_start", "window_end"} <= set(windows.columns)
+    with pytest.raises(ValueError):
+        pair_correlation(*attracted, shape=SIZE, n_shifts=0)
+
+
+def test_population_distance_has_every_window(attracted):
+    last = int(attracted[1]["FRAME"].max())
+    windows = population_distance(*attracted, shape=SIZE, n_shifts=2, time_bins=[0, last + 1, last + 5])
+    assert list(windows["window_start"]) == [0, last + 1]
+    assert np.isfinite(windows["distance"].iloc[0]) and np.isnan(windows["distance"].iloc[1])
+    outside = population_distance(*attracted, shape=SIZE, n_shifts=2, time_bins=[last + 1, last + 5])
+    assert len(outside) == 1 and outside["distance"].isna().all()
+
+
+def test_population_distance_frame_by_frame(attracted):
+    per_frame = population_distance(*attracted, shape=SIZE, n_shifts=5)
+    assert list(per_frame["frame"]) == sorted(attracted[1]["FRAME"].unique())
+    assert (per_frame["distance"] > 0).all() and (per_frame["null_low"] <= per_frame["null_high"]).all()
+    windows = population_distance(*attracted, shape=SIZE, n_shifts=0, time_bins=3)
+    assert len(windows) == 3 and "null" not in windows.columns
+
+
+def test_per_condition_tells_the_conditions_apart(attracted, blind):
+    # The same positions twice: attracted effectors in one condition, blind
+    # ones in the other, each tested against its own shifted tracks.
+    targets = pd.concat([attracted[0].assign(antibody="cognate"), blind[0].assign(antibody="blind")])
+    effectors = pd.concat([attracted[1].assign(antibody="cognate"), blind[1].assign(antibody="blind")])
+    result = per_condition(arrival_test, targets, effectors, "antibody", CONTACT, shape=SIZE, n_shifts=49)
+    assert list(result.columns[:1]) == ["condition"]
+    pooled = result[result["position"] == "all"].set_index("condition")["ratio"]
+    assert pooled["cognate"] > 2
+    assert 0.6 < pooled["blind"] < 1.5
+    # Four positions per condition, the replicates of the comparison.
+    assert (result[result["position"] != "all"].groupby("condition").size() == 4).all()
+
+    curves = per_condition(pair_correlation, targets, effectors, "antibody", shape=SIZE, n_shifts=9,
+                           max_distance=60, bins=6)
+    assert curves.groupby("condition").size().to_dict() == {"blind": 6, "cognate": 6}
+
+
+def test_per_condition_needs_the_column(attracted):
+    with pytest.raises(KeyError):
+        per_condition(arrival_test, *attracted, "antibody", CONTACT)

@@ -99,6 +99,15 @@ Fit the model
        contact;
    *   ``contact_<channel>_mean``: the contact-site intensities, when they were
        measured with the neighborhood, 0 out of contact;
+   *   the counts of every neighborhood of the population
+       (``inclusive_count_*``, ``intermediate_count_*``, ``exclusive_count_*``),
+       0 on a frame where the cell is not detected, to take the neighbors of
+       another neighborhood next to the contacts of the one fitted. For
+       instance, a target-target neighborhood computed with the death status
+       of the neighbors gives ``inclusive_count_s1_neighborhood_self_...``,
+       the dead targets around each target: fitted with ``in_contact``, it
+       tells whether targets die more next to dead ones beyond the contacts
+       they receive there;
    *   then any measurement of the cell itself (area, intensities, shape
        features...), frame by frame. On a frame where the cell was not
        detected, it keeps its last value. Fitted together with the contact
@@ -143,6 +152,26 @@ Fit the model
        seen some time after its cause, e.g. the uptake of a death dye a few
        frames after the lethal hit. The first ``lag`` frames of each cell,
        without past exposure, are left out;
+   *   **scan lags up to [frames]**: also fit the model at every lag from 0
+       to this one, and plot each hazard ratio against the lag. When the
+       delay between the cause and the event is unknown, the hazard ratio of
+       contact rises over the lags that reach into the lethal contact and
+       peaks at the delay, marked on the plot when the ratio there is
+       clearly above 1; a delay that varies from cell to cell gives a
+       plateau over its range rather than a peak. In Python,
+       ``celldetective.hazard.fit_hazard_per_lag`` and
+       ``peak_lag`` do the same;
+   *   **fit the range of delays** (with the scan): measures that range.
+       For the first neighborhood, the contact is averaged over the frames
+       ``lo`` to ``hi`` before each interval (the share of them in contact),
+       as if every delay of the range were equally likely, and the model is
+       fitted for every range up to the longest lag scanned. The range with
+       the highest likelihood is the delay range: a table gives it with a 95%
+       interval for each of its ends (the ranges within the 95% region of
+       the likelihood ratio), a heatmap shows the likelihood of every range
+       with that region outlined, and the lag plot shades the range, its
+       intervals lighter. A sharp delay gives a range of one lag. In Python,
+       ``fit_delay_range`` and ``delay_range``;
    *   **baseline per**: give each ``well`` or ``position`` its own baseline
        hazard, so that cells are only compared with cells of the same well or
        position. Do it when wells differ in conditions that change the death
@@ -215,6 +244,39 @@ the cell keeps its last value; the intervals before the first measurement of
 a cell have none and are left out of the fit. A cell whose event
 happened before it was followed (``class_death`` = 2, or an event before the
 **follow from** time) is left out.
+
+
+Read the event rate at each level of a covariate
+------------------------------------------------
+
+A hazard ratio is relative and assumes an effect of a fixed shape: the same
+factor for each neighbor, each minute of contact. Check **event rate by level
+of each covariate** to read the rates themselves, from the long table: for
+each covariate checked, the fraction of the frames at each of its levels that
+end with the event (out of contact and in contact, by number of neighbors, by
+age of the contact, by class of a measurement). A threshold (a contact that
+only kills once it has lasted), a saturation or a cooperation between
+neighbors shows as it is.
+
+*   **levels**: a covariate with up to this many values (``in_contact``,
+    ``n_neighbors``) gets one level per value; a continuous one is cut into
+    this many classes of equal counts.
+*   **frames with query**: keeps only some frames of the long table, e.g.
+    ``in_contact == 1`` for the rates by age of the contact
+    (``ongoing_contact``) among the frames in contact.
+
+A table opens with, for each covariate (and condition, with **fit separately
+per**) and level: the ``cells``, ``intervals`` (frames) and ``events``, the
+``rate`` per frame with its Wilson 95% interval, and the ``excess``: the
+probability of the event in excess of the first level (the ``baseline``,
+e.g. out of contact). With the baseline acting alone at every level, it is
+``1 - (1 - rate) / (1 - baseline rate)``: the probability that a frame of
+contact kills, the deaths from other causes set aside. Its 95% interval comes
+from resampling the cells with all their frames. The figure plots the rates
+above the excess, one column per covariate.
+
+In Python, ``celldetective.hazard.event_rates`` takes any long table and
+covariate, with the bins and the baseline of your choice.
 
 
 Relate contact episodes to the event

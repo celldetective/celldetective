@@ -142,7 +142,7 @@ Accessible via **Analyze > Plot Survival**.
 
 **Data Selection**
 
-*   **Population**: Target cell population.
+*   **Population**: Target cell population, a pair population, or a pair population split by encounter (``<reference>-<neighbor> encounters (<neighborhood>)``): one unit per contact episode, with the times ``t_encounter`` and ``t_separation``.
 *   **Time of Reference**: Start point (:math:`T=0`, e.g., ``t_firstdetection``).
 *   **Time of Interest**: End event (e.g., ``t_death``).
 
@@ -150,6 +150,12 @@ Accessible via **Analyze > Plot Survival**.
 
 *   **Query**: Pandas query string helper (e.g., ``TRACK_ID > 10``).
 *   **Cut obs. time [min]**: Censoring threshold.
+
+**Clock**
+
+*   **Survival against**: ``time`` (default), or, for each neighborhood computed for the population, ``time in contact`` (only the time the cell spends with at least one neighbor counts) or ``neighbors x time`` (each neighbor counts: two at once count double). Offered for single populations with a neighborhood.
+*   **Event window [frames]** (encounter populations, e.g. ``targets-effectors encounters (contact_0_px)``): An event of a cell (e.g. ``reference_t_death``) belongs to an encounter when it happens during the contact or within this many frames after it. Default ``3``.
+*   **Split shared events** (encounter populations): An event of a reference or neighbor cell belonging to several of its encounters (a target dying in contact with two effectors, an effector dying or dividing while touching two targets) credits each with its share, 1 / their number, the rest counting as censored, so that each event counts once. Default: unchecked, each encounter credited with the whole event.
 
 **Visualization**
 
@@ -168,7 +174,7 @@ Accessible via **Analyze > hazard model**, under **Survival**. See :doc:`/how-to
 *   **reference population**: Population whose event is studied; the populations with an event time (``t_*`` column) are listed.
 *   **neighborhoods**: Neighborhoods (``inclusive_count_`` columns) to fit the model for, one fit each. Default: the first one. Optional: without a neighborhood, the model only takes the measurements of the cells and the conditions of the wells, and no contact covariate.
 *   **event**: Event time column (``t_*``) of the reference population, with its ``class_*`` column. Default: ``t_death`` when present.
-*   **covariates**: ``in_contact``, ``n_neighbors``, ``weighted_neighbors`` (from the ``intermediate_count_`` column), ``cumulative_contact``, ``ongoing_contact``, the measured ``contact_<channel>_mean`` columns (0 out of contact) and the numeric measurements of the cell (area, intensities, ...; their last value on a frame where the cell is not detected). Default: ``in_contact`` and ``cumulative_contact``.
+*   **covariates**: ``in_contact``, ``n_neighbors``, ``weighted_neighbors`` (from the ``intermediate_count_`` column), ``cumulative_contact``, ``ongoing_contact``, the measured ``contact_<channel>_mean`` columns (0 out of contact), the counts of every neighborhood (``inclusive_count_*``, ``intermediate_count_*``, ``exclusive_count_*``, 0 when the cell is not detected) and the numeric measurements of the cell (area, intensities, ...; their last value on a frame where the cell is not detected). Default: ``in_contact`` and ``cumulative_contact``.
     The conditions of the wells that differ between them (``[Labels]`` of ``config.ini``) are offered as ``<label> (each vs <value of the first well>)``: one indicator covariate per other value. A numeric condition is also offered as a continuous covariate, as ``<label>`` and ``log10(1 + <label>)``.
 *   **fit separately per**: ``none`` (default) or a condition of the wells: one fit per value, each a series of the plot.
 *   **select cells with query**: Pandas query on the reference table.
@@ -177,12 +183,20 @@ Accessible via **Analyze > hazard model**, under **Survival**. See :doc:`/how-to
 
 *   **follow from**: When each cell starts to be at risk: its **first frame** (default) or an event time column.
 *   **lag [frames]**: Frames between the exposure and the interval of time it explains. Default ``0``.
+*   **scan lags up to [frames]**: Also fit the model at every lag from 0 to this one, shown as a table and a plot of the hazard ratios against the lag, with the peak of each series marked when its ratio is clearly above 1. Default ``no scan``.
+*   **fit the range of delays**: With the scan, also fit the range of delays [lo, hi] between the contact and the event, for the first neighborhood: the contact averaged over the frames lo to hi before each interval, every range up to the longest lag scanned compared by its likelihood. Shown as a table of the best range with a 95% interval for each end, a heatmap of the likelihood and a band on the lag plot. Default: unchecked.
 *   **baseline per**: ``none`` (default), ``well`` or ``position``: strata of the Cox model, each with its own baseline hazard.
 *   **penalty**: L2 penalty on the coefficients. 0.5 times the sum of the squared coefficients, whatever the number of cells and frames. Default ``0.5``.
 *   **duration unit**: ``min`` (default), ``h`` or ``frame``, for ``start``, ``stop`` and the contact durations. Only used with the ratios per unit.
 *   **time calibration (frame to min)**: Duration of a frame. Default: the experiment's.
 *   **hazard ratio per standard deviation**: The ratio of each covariate that is not binary is per standard deviation, to compare covariates of different units. Default: checked.
 *   **show the long table**: Also open the table the model is fitted on, for the first neighborhood checked.
+
+**Event rates**
+
+*   **event rate by level of each covariate**: Also read the event rate per frame at each level of each covariate checked, with the probability of the event in excess of the first level, as a table and a plot. The options below are shown once it is checked.
+*   **levels**: One level per value of a covariate with up to this many values, else this many classes of equal counts. Default ``12``.
+*   **frames with query**: Pandas query on the long table, e.g. ``in_contact == 1``. Default: empty, all the frames.
 
 **Contact episodes** (needs the pair measurements)
 
@@ -191,6 +205,27 @@ Accessible via **Analyze > hazard model**, under **Survival**. See :doc:`/how-to
 *   **after the**: ``end`` (default) or ``start`` of the episode.
 *   **max gap [frames]**: Contacts interrupted for up to this many frames make one episode. Default ``0``.
 *   **duration bins**: Edges of the classes of episode duration, in frames. Default ``1, 3, 6, 12, inf``.
+
+.. _ref_spatial_settings:
+
+Spatial Relations Settings
+--------------------------
+
+Accessible via **Analyze > spatial relations**, under **Positions**. See :doc:`/how-to-guides/advanced/test-attraction-or-chance`. The populations whose tables have ``POSITION_X``, ``POSITION_Y`` and ``FRAME`` are listed.
+
+*   **view the positions**: Open a viewer of every population on one plane, one color each, with a position selector, a frame slider and a trail of the last frames of each track.
+*   **reference population**: The cells the others may be drawn to (targets, say).
+*   **moving population**: The cells whose positions and motion are tested (effectors, say); their tracks, shifted at random, give the blind cells.
+*   **contact distance [px]**: Distance between centres below which two cells touch. Default: the sum of the radii of the two populations, from their median areas (20 without an ``area`` column).
+*   **arrivals**: Fraction of the free steps that end in contact, relative to shifted tracks, per position and pooled, with a p-value (``arrival_test``). Default: checked.
+*   **heading**: Mean cosine between the steps of free moving cells and the direction of the nearest reference cell, by distance (``approach_bias``).
+*   **nearest distances**: Fraction of the moving cells within each distance of the nearest reference cell (``nearest_target_distances``).
+*   **pair correlation**: Pairs at each distance relative to shifted tracks, g(r) (``pair_correlation``). Default: checked.
+*   **population distance**: Sliced Wasserstein distance between the two populations, frame by frame (``population_distance``).
+*   **separately per**: ``none`` (default), a condition of the wells that differs between them (``[Labels]`` of ``config.ini``) or ``well``: each analysis is run once per value, against its own shifted tracks, one panel per value (the arrivals side by side, with the ratio of each position).
+*   **largest distance [px]**: Farthest distance of the curves. Default ``auto``: five contact distances.
+*   **time windows**: Number of windows of the movie tested each on its own. Default ``1``, the whole movie.
+*   **shifted copies**: Shifted copies of each position for the band of chance and the p-values. Default ``99``.
 
 .. _ref_single_cell_measurements:
 

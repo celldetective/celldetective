@@ -95,6 +95,30 @@ class AnalysisPanel(QFrame, Styles):
         self.hazard_btn.clicked.connect(self.configure_hazard)
         self.grid.addWidget(self.hazard_btn)
 
+        spatial_lbl = QLabel("Positions")
+        spatial_lbl.setStyleSheet(
+            """
+			font-weight: bold;
+			padding: 0px;
+			"""
+        )
+        self.grid.addWidget(spatial_lbl, alignment=Qt.AlignCenter)
+
+        from fonticon_mdi6 import MDI6
+        from superqt.fonticon import icon
+
+        self.spatial_btn = QPushButton("spatial relations")
+        self.spatial_btn.setIcon(icon(MDI6.scatter_plot_outline, color="black"))
+        self.spatial_btn.setToolTip(
+            "View the positions of every population frame by frame, and test whether\n"
+            "the cells of one population are drawn to those of another or meet them\n"
+            "by chance, against the same tracks shifted at random."
+        )
+        self.spatial_btn.setStyleSheet(self.button_style_sheet_2)
+        self.spatial_btn.setIconSize(QSize(35, 35))
+        self.spatial_btn.clicked.connect(self.configure_spatial)
+        self.grid.addWidget(self.spatial_btn)
+
         signal_lbl = QLabel("Single-cell signals")
         signal_lbl.setStyleSheet(
             """
@@ -184,3 +208,16 @@ class AnalysisPanel(QFrame, Styles):
             return None
         self.config_hazard.show()
         center_window(self.config_hazard)
+
+    def configure_spatial(self):
+        """
+        Open the window of the spatial relations between populations.
+        """
+        from celldetective.gui.spatial_ui import ConfigSpatial
+
+        self.config_spatial = ConfigSpatial(self)
+        if not self.config_spatial.cols_per_pop:
+            generic_message("No population table has positions (POSITION_X, POSITION_Y, FRAME).")
+            return None
+        self.config_spatial.show()
+        center_window(self.config_spatial)

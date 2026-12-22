@@ -18,9 +18,16 @@ intensities...) and the conditions of its well (a concentration...):
     ``(start, stop]``, holding the covariates of the cell up to the start of
     the interval (its contact exposure, its measurements...) and whether the
     event happened in it.
+-   :func:`event_rates` reads the event rate per interval off it at each
+    level of a covariate (out of contact and in contact, by number of
+    neighbors...), absolute and without a model, with the probability of the
+    event in excess of a baseline level.
 -   :func:`fit_hazard` fits a Cox proportional-hazards model to it,
     and :func:`fit_hazard_per_neighborhood` repeats the fit for several
     neighborhoods, e.g. contact distances.
+-   :func:`fit_hazard_per_lag` repeats it for several lags between the
+    exposure and the event, and :func:`peak_lag` reads the delay between a
+    lethal hit and the death off the peak of the hazard ratio.
 
 The exposure of an interval only uses what happened before it, so that a cell
 which dies early is not counted as little exposed because it died (the
@@ -41,6 +48,7 @@ import numpy as np
 import pandas as pd
 
 from celldetective import get_logger
+from celldetective.utils.maths import wilson_interval
 
 logger = get_logger(__name__)
 
@@ -53,7 +61,26 @@ CONTACT_COVARIATES: Dict[str, str] = {
     "ongoing_contact": "time since the current contact began, 0 out of contact",
 }
 
+#: The contact covariates that are a quantity per frame (the others accumulate over time).
+PER_FRAME_CONTACT = ("in_contact", "n_neighbors", "weighted_neighbors")
+
 _DURATION_UNITS = {"frame": None, "min": 1.0, "h": 60.0}
+
+
+def contact_exposure(table: pd.DataFrame, neighborhood: str, covariate: str = "in_contact") -> pd.Series:
+    """
+    What each frame of a cell adds to a clock of contact, e.g. for
+    ``compute_survival(..., exposure=...)`` in :mod:`celldetective.events`:
+    ``in_contact`` (1 with at least one neighbor, else 0), ``n_neighbors``
+    or ``weighted_neighbors`` (see :data:`CONTACT_COVARIATES`), from the
+    counts of the neighborhood, a missing count counting as 0.
+    """
+    neighborhood = neighborhood_name(neighborhood)
+    if covariate not in PER_FRAME_CONTACT:
+        raise ValueError(f"{covariate} is not a quantity per frame: one of {PER_FRAME_CONTACT}.")
+    prefix = "intermediate_count_" if covariate == "weighted_neighbors" else "inclusive_count_"
+    counts = table[prefix + neighborhood].fillna(0).astype(float)
+    return (counts > 0).astype(int) if covariate == "in_contact" else counts
 
 
 def _event_columns(event: str) -> Tuple[str, str]:
@@ -64,12 +91,21 @@ def _event_columns(event: str) -> Tuple[str, str]:
     return f"class_{event}", f"t_{event}"
 
 
-def _neighborhood_name(neighborhood: str) -> str:
+#: The prefixes of the counts of neighbors a neighborhood writes in the table of its reference cells.
+COUNT_PREFIXES = ("inclusive_count_", "intermediate_count_", "exclusive_count_")
+
+
+def neighborhood_name(neighborhood: str) -> str:
     """The neighborhood column from any of its derived column names."""
-    for prefix in ("status_", "inclusive_count_", "intermediate_count_", "exclusive_count_"):
+    for prefix in ("status_", *COUNT_PREFIXES):
         if neighborhood.startswith(prefix):
             return neighborhood[len(prefix):]
     return neighborhood
+
+
+def neighborhoods_of(columns: Sequence[str]) -> list:
+    """The neighborhoods computed for a table, from its columns."""
+    return [neighborhood_name(c) for c in columns if c.startswith("inclusive_count_neighborhood")]
 
 
 def neighborhood_distance(neighborhood: str) -> float:
@@ -77,7 +113,7 @@ def neighborhood_distance(neighborhood: str) -> float:
     from celldetective.relative_measurements import extract_neighborhood_settings
 
     try:
-        return float(extract_neighborhood_settings(_neighborhood_name(neighborhood))["distance"])
+        return float(extract_neighborhood_settings(neighborhood_name(neighborhood))["distance"])
     except Exception:
         return np.nan
 
@@ -187,21 +223,214 @@ def binned_event_fraction(
     grouped = outcomes.groupby(cut, observed=False)["outcome"]
     n = grouped.size()
     k = grouped.sum()
-    z = 1.959964
+    lower, upper = wilson_interval(k.to_numpy(), n.to_numpy())
     with np.errstate(invalid="ignore", divide="ignore"):
-        p = k / n
-        centre = (p + z**2 / (2 * n)) / (1 + z**2 / n)
-        half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
+        fraction = k.to_numpy() / n.to_numpy()
     return pd.DataFrame(
         {
             "bin": n.index.astype(str),
             "n": n.to_numpy(),
             "events": k.to_numpy(),
-            "fraction": p.to_numpy(),
-            "ci_lower": (centre - half).to_numpy(),
-            "ci_upper": (centre + half).to_numpy(),
+            "fraction": fraction,
+            "ci_lower": lower,
+            "ci_upper": upper,
         }
     )
+
+
+def _bin_edges(values: pd.Series, bins, max_levels: int) -> Optional[np.ndarray]:
+    """None for one bin per value, when there are at most ``max_levels``,
+    else the edges of ``max_levels`` bins of equal counts; ``bins`` gives
+    their number or their edges (closed on the left) instead."""
+    if bins is None and values.nunique() <= max_levels:
+        return None
+    if bins is None or np.isscalar(bins):
+        edges = np.unique(np.quantile(values, np.linspace(0, 1, int(bins or max_levels) + 1)))
+        # The largest value in the last bin, a single value in a bin of its own.
+        return np.append(edges[: max(1, len(edges) - 1)], np.inf)
+    return np.asarray(bins, dtype=float)
+
+
+def _distinct_labels(values) -> list:
+    """The values as in :func:`format_condition`, with more digits when that
+    would write two of them the same."""
+    labels = [format_condition(v) for v in values]
+    for digits in (9, 12, 17):
+        if len(set(labels)) == len(labels):
+            break
+        labels = [f"{v:.{digits}g}" for v in values]
+    return labels
+
+
+def _apply_bins(values: pd.Series, edges: Optional[np.ndarray]) -> Tuple[pd.Series, list]:
+    """The label of the bin of each value (NaN out of the bins) and the
+    labels of the bins in order."""
+    if edges is None:
+        levels = np.sort(values.unique())
+        labels = _distinct_labels(levels)
+        return values.map(dict(zip(levels, labels))), labels
+    cut = pd.cut(values, bins=edges, right=False)
+    bins = cut.cat.categories
+    ends = np.unique([*bins.left, *bins.right])
+    text = dict(zip(ends, _distinct_labels(ends)))
+    labels = [f"[{text[i.left]}, {text[i.right]})" for i in bins]
+    return cut.cat.rename_categories(labels).astype(object), labels
+
+
+def _covariate_rates(table, covariate, bins, baseline, max_levels, n_boot, rng) -> Optional[pd.DataFrame]:
+    """The rows of :func:`event_rates` for one covariate in one table; None without a value of it in the bins."""
+    table = table.dropna(subset=[covariate])
+    if table.empty:
+        return None
+    values = table[covariate].astype(float)
+    edges = _bin_edges(values, bins, max_levels)
+    binned, labels = _apply_bins(values, edges)
+    kept = binned.notna().to_numpy()
+    table, binned = table[kept], binned[kept]
+    if table.empty:
+        return None
+    if table.empty:
+        return None
+    b = pd.Categorical(binned, categories=labels).codes
+    c, cells = pd.factorize(table["cell"])
+    event = table["event"].to_numpy(dtype=float)
+    # The intervals and events of each cell in each bin, for the resampling.
+    shape = (len(cells), len(labels))
+    n = np.zeros(shape)
+    k = np.zeros(shape)
+    np.add.at(n, (c, b), 1)
+    np.add.at(k, (c, b), event)
+    intervals, events = n.sum(axis=0), k.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rate = events / intervals
+    lower, upper = wilson_interval(events, intervals)
+
+    if baseline is None:
+        base = int(np.flatnonzero(intervals > 0)[0])
+    else:
+        if baseline in labels:
+            label = baseline
+        elif edges is None:  # by value: the labels of close levels have more digits than one level alone
+            label = dict(zip(np.sort(values.unique()), labels)).get(float(baseline))
+        else:
+            label = _apply_bins(pd.Series([float(baseline)]), edges)[0].iloc[0]
+        if label not in labels:
+            raise ValueError(f"The baseline {baseline} is in no bin of {covariate}.")
+        base = labels.index(label)
+
+    def excess(rates):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return 1 - (1 - rates) / (1 - rates[..., base : base + 1])
+
+    bounds = np.full((2, len(labels)), np.nan)
+    if n_boot > 0:
+        draws = rng.multinomial(len(cells), np.full(len(cells), 1 / len(cells)), size=n_boot)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            boot = excess((draws @ k) / (draws @ n))
+        bounds = np.nanpercentile(boot, [2.5, 97.5], axis=0)
+    value = pd.Series(table[covariate].to_numpy(dtype=float)).groupby(b).mean()
+    return pd.DataFrame({
+        "covariate": covariate,
+        "bin": labels,
+        "value": value.reindex(range(len(labels))).to_numpy(),
+        "cells": (n > 0).sum(axis=0),
+        "intervals": intervals.astype(int),
+        "events": events.astype(int),
+        "rate": rate,
+        "ci_lower": lower,
+        "ci_upper": upper,
+        "baseline": np.arange(len(labels)) == base,
+        "excess": excess(rate),
+        "excess_ci_lower": bounds[0],
+        "excess_ci_upper": bounds[1],
+    })
+
+
+def event_rates(
+    long_table: pd.DataFrame,
+    covariates,
+    bins=None,
+    baseline=None,
+    split_by: Optional[str] = None,
+    max_levels: int = 12,
+    n_boot: int = 200,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """
+    The event rate per interval of a long table against the level of a
+    covariate: what fraction of the frames spent at each level ends with
+    the event, e.g. the death rate out of contact and in contact, by number
+    of neighbors, by age of the contact or by a measurement of the cell.
+
+    Unlike the hazard ratio of :func:`fit_hazard`, the rates are absolute
+    and make no assumption on the shape of the effect: a threshold (a
+    contact that only kills once mature), a saturation or a cooperation
+    between neighbors show as they are. Each level is also compared with a
+    ``baseline`` level (out of contact, say): with the baseline acting
+    alone at every level, the probability that the excess causes the event
+    in an interval is ``1 - (1 - rate) / (1 - baseline rate)``, e.g. the
+    probability that a frame of contact kills, the deaths from other causes
+    set aside.
+
+    Parameters
+    ----------
+    long_table : pandas.DataFrame
+        Output of :func:`time_varying_table`, with ``cell`` and ``event``,
+        possibly filtered (e.g. the intervals in contact only, for the
+        rates by age of the contact).
+    covariates : str or sequence of str
+        Columns of the long table to bin the intervals by.
+    bins : int or sequence of float, optional
+        By default, one bin per value of a covariate with at most
+        ``max_levels`` values (contact, number of neighbors), else
+        ``max_levels`` bins of equal counts; a number of bins of equal
+        counts, or their edges (closed on the left, ``inf`` for an open
+        last bin), instead.
+    baseline : optional
+        The level the others are compared with: a value of the covariate,
+        or the label of its bin; by default the first bin (the lowest
+        values).
+    split_by : str, optional
+        A column of the long table (a condition of the wells, say): the
+        rates are computed for each of its values.
+    max_levels : int, optional
+        See ``bins``.
+    n_boot : int, optional
+        Resamples of the cells for the 95% intervals of the excess; 0 for
+        none. The intervals of a cell are not independent observations of
+        a level, so the cells are resampled with all their intervals.
+    seed : int, optional
+        Seed of the resampling.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per covariate (and condition) and bin: ``covariate``,
+        ``bin``, ``value`` (the mean of the covariate in the bin),
+        ``cells``, ``intervals``, ``events``, ``rate`` with its Wilson 95%
+        interval (``ci_lower``, ``ci_upper``), ``baseline`` (whether the
+        bin is the baseline), ``excess`` with its interval
+        (``excess_ci_lower``, ``excess_ci_upper``, NaN without
+        resampling).
+    """
+    covariates = [covariates] if isinstance(covariates, str) else list(covariates)
+    for col in ["cell", "event", *covariates, *([split_by] if split_by else [])]:
+        if col not in long_table.columns:
+            raise KeyError(f"Column {col} not found in the long table.")
+    groups = _condition_groups(long_table, split_by)
+    rng = np.random.default_rng(seed)
+    results = []
+    for covariate in covariates:
+        for condition, table in groups:
+            result = _covariate_rates(table, covariate, bins, baseline, max_levels, n_boot, rng)
+            if result is None:
+                continue
+            if split_by is not None:
+                result.insert(0, "condition", _condition_label(split_by, condition))
+            results.append(result)
+    if not results:
+        raise ValueError("No interval with a value of the covariates in the bins.")
+    return pd.concat(results, ignore_index=True)
 
 
 def time_varying_table(
@@ -268,10 +497,10 @@ def time_varying_table(
     if neighborhood is None:
         count_col = weight_col = None
     else:
-        neighborhood = _neighborhood_name(neighborhood)
+        neighborhood = neighborhood_name(neighborhood)
         count_col = f"inclusive_count_{neighborhood}"
         weight_col = f"intermediate_count_{neighborhood}"
-    extra = list(extra_covariates or [])
+    extra = list(dict.fromkeys(extra_covariates or []))
     for col in [c for c in ("TRACK_ID", "FRAME", count_col, time_col, *extra) if c]:
         if col not in reference.columns:
             raise KeyError(f"Column {col} not found in the reference table.")
@@ -281,7 +510,8 @@ def time_varying_table(
 
     keys = [c for c in ("well", "position") if c in reference.columns] + ["TRACK_ID"]
     per_cell = list(dict.fromkeys([time_col] + [c for c in (class_col, origin) if c and c in reference.columns]))
-    per_frame = [c for c in (count_col, weight_col, *extra) if c and c in reference.columns]
+    # A count of the neighborhood of the model can also be an extra covariate.
+    per_frame = list(dict.fromkeys(c for c in (count_col, weight_col, *extra) if c and c in reference.columns))
     data = (
         reference.dropna(subset=["TRACK_ID", "FRAME"])
         .loc[:, list(dict.fromkeys(keys + ["FRAME"] + per_cell + per_frame))]
@@ -323,12 +553,14 @@ def time_varying_table(
         })
     if weight_col and weight_col in grid.columns:
         covariates["weighted_neighbors"] = grid[weight_col].fillna(0).to_numpy(dtype=float)
-    # A contact-site measurement is missing because there is no contact: 0.
-    # A cell measurement is missing because the cell was not detected on that
+    # A contact-site measurement is missing because there is no contact, a
+    # count of neighbors (of another neighborhood, say) because the cell
+    # was not detected, as for the contact covariates: 0. A cell
+    # measurement is missing because the cell was not detected on that
     # frame: it keeps its last value; frames before its first measurement
     # stay missing and are left out of the fit.
-    contact_site = [c for c in extra if c.startswith("contact_")]
-    measured = [c for c in extra if not c.startswith("contact_")]
+    contact_site = [c for c in extra if c.startswith(("contact_", *COUNT_PREFIXES))]
+    measured = [c for c in extra if c not in contact_site]
     filled = pd.concat(
         [grid[contact_site].astype(float).fillna(0),
          grid[measured].astype(float).groupby(row_of_cell).ffill()],
@@ -537,11 +769,11 @@ def fit_hazard_per_neighborhood(
         With ``return_tables``: the long table of each neighborhood that could
         be built.
     """
-    groups = [(None, reference)] if split_by is None else list(reference.groupby(split_by, sort=True))
+    groups = _condition_groups(reference, split_by)
     summaries, tables = [], {}
     for condition, cells in groups:
         for neighborhood in list(neighborhoods) or [None]:
-            neighborhood = None if neighborhood is None else _neighborhood_name(neighborhood)
+            neighborhood = None if neighborhood is None else neighborhood_name(neighborhood)
             name = neighborhood or "none"
             try:
                 table = time_varying_table(cells, neighborhood, event, **table_options)
@@ -555,10 +787,228 @@ def fit_hazard_per_neighborhood(
             summary.insert(0, "distance", np.nan if neighborhood is None else neighborhood_distance(neighborhood))
             summary.insert(0, "neighborhood", name)
             if split_by is not None:
-                summary.insert(0, "condition", f"{split_by} = {format_condition(condition)}")
+                summary.insert(0, "condition", _condition_label(split_by, condition))
             summaries.append(summary)
     summary = pd.concat(summaries, ignore_index=True)
     return (summary, tables) if return_tables else summary
+
+
+def fit_hazard_per_lag(
+    reference: pd.DataFrame,
+    neighborhoods: Sequence[str],
+    event: str,
+    covariates: Sequence[str],
+    lags: Sequence[int],
+    **options,
+) -> pd.DataFrame:
+    """
+    Fit the same hazard model at several lags between the exposure and the
+    event: a lag scan.
+
+    A lethal hit is not seen at once: a cell killed by a contact goes on
+    looking alive for some frames before its death is seen. The hazard ratio
+    of contact then rises over the lags that reach into the lethal contact
+    and peaks at the delay between the hit and the death (see
+    :func:`peak_lag`); a delay that varies from cell to cell gives a plateau
+    over its range rather than a peak.
+
+    Parameters
+    ----------
+    reference : pandas.DataFrame
+        Table of the reference population (see :func:`time_varying_table`).
+    neighborhoods, event, covariates
+        As in :func:`fit_hazard_per_neighborhood`.
+    lags : sequence of int
+        The lags to fit, in frames, e.g. ``range(13)``.
+    **options
+        Passed to :func:`fit_hazard_per_neighborhood` (``strata``,
+        ``penalizer``, ``split_by``...) and :func:`time_varying_table`
+        (``origin``, ``duration_unit``...).
+
+    Returns
+    -------
+    pandas.DataFrame
+        The summaries of :func:`fit_hazard_per_neighborhood` stacked, with
+        the ``lag`` of each fit first.
+    """
+    if "lag" in options or "return_tables" in options:
+        raise TypeError("The lags are given by lags, and the long tables of a lag scan are not returned.")
+    lags = [int(lag) for lag in lags]
+    if not lags:
+        raise ValueError("No lag to fit.")
+    summaries = []
+    for lag in lags:
+        summary = fit_hazard_per_neighborhood(reference, neighborhoods, event, covariates, lag=lag, **options)
+        summary.insert(0, "lag", lag)
+        summaries.append(summary)
+    return pd.concat(summaries, ignore_index=True)
+
+
+def peak_lag(scan: pd.DataFrame, covariate: str = "in_contact", significant: bool = False) -> pd.DataFrame:
+    """
+    The lag at which the hazard ratio of a covariate peaks, in a lag scan.
+
+    Parameters
+    ----------
+    scan : pandas.DataFrame
+        Output of :func:`fit_hazard_per_lag`.
+    covariate : str
+        The covariate whose peak is looked for.
+    significant : bool, optional
+        Keep only the peaks whose 95% interval is above 1: a peak of a ratio
+        that is not clearly above 1 tells no delay.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per neighborhood (and condition, when the scan was split):
+        the row of the scan at the peak, its ``lag`` and ``hazard_ratio``
+        among the others.
+    """
+    if "hazard_ratio" not in scan.columns:
+        raise ValueError("No fit in the lag scan.")
+    rows = scan[(scan["covariate"] == covariate) & scan["hazard_ratio"].notna()]
+    if rows.empty:
+        raise ValueError(f"No fit of {covariate} in the lag scan.")
+    keys = [c for c in ("condition", "neighborhood") if c in rows.columns]
+    peaks = rows.loc[rows.groupby(keys, sort=False)["hazard_ratio"].idxmax()]
+    if significant:
+        peaks = peaks[peaks["ci_lower"] > 1]
+    return peaks.reset_index(drop=True)
+
+
+def fit_delay_range(
+    reference: pd.DataFrame,
+    neighborhood: str,
+    event: str,
+    max_lag: int,
+    covariate: str = "in_contact",
+    strata: Optional[Sequence[str]] = None,
+    penalizer: float = 0.0,
+    split_by: Optional[str] = None,
+    **table_options,
+) -> pd.DataFrame:
+    """
+    Fit the delay between a lethal contact and the event as a range of lags.
+
+    When the delay varies from cell to cell, the lag scan of
+    :func:`fit_hazard_per_lag` shows a plateau rather than a peak. Here the
+    exposure of an interval is the contact averaged over the frames
+    ``lo`` to ``hi`` before it (the fraction of them in contact, for
+    ``in_contact``), as if each delay of the range were equally likely, and
+    a Cox model is fitted for every range up to ``max_lag``. The ranges are
+    compared by their log-likelihood (see :func:`delay_range`): every fit
+    holds the same intervals, those followed from ``max_lag`` frames after
+    the start of each cell, so that their likelihoods can be compared.
+
+    Parameters
+    ----------
+    reference : pandas.DataFrame
+        Table of the reference population (see :func:`time_varying_table`).
+    neighborhood : str
+        The neighborhood of the contacts.
+    event : str
+        The event, e.g. ``death``.
+    max_lag : int
+        The longest delay considered, in frames.
+    covariate : str, optional
+        The contact per frame that is averaged: ``in_contact`` (default),
+        ``n_neighbors`` or ``weighted_neighbors``.
+    strata, penalizer
+        As in :func:`fit_hazard`.
+    split_by : str, optional
+        A column of the reference table: one surface per value.
+    **table_options
+        Passed to :func:`time_varying_table` (``origin``, ...).
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per range (and condition): ``lo``, ``hi``, the
+        ``hazard_ratio`` of the averaged contact with its 95% interval, the
+        ``log_likelihood`` of the fit (NaN when it failed), ``delta`` (its
+        difference to the best range) and ``in_region``, whether the range is
+        within the 95% likelihood region of the best one.
+    """
+    from scipy.stats import chi2
+
+    if covariate not in PER_FRAME_CONTACT:
+        raise ValueError(f"The covariate must be one of {PER_FRAME_CONTACT}.")
+    if "lag" in table_options:
+        raise TypeError("The lags are given by max_lag.")
+    max_lag = int(max_lag)
+    if max_lag < 0:
+        raise ValueError("The lag must be positive.")
+    strata = list(strata or [])
+    # Two parameters, the ends of the range: the 95% region of the likelihood ratio.
+    drop = chi2.ppf(0.95, 2) / 2
+    groups = _condition_groups(reference, split_by)
+    surfaces = []
+    for condition, cells in groups:
+        table = time_varying_table(cells, neighborhood, event, lag=max_lag, **table_options)
+        keys = ["cell", "start"]
+        # The contact k frames before each interval, from the long table at lag k.
+        history = np.column_stack([
+            table[keys].merge(
+                time_varying_table(cells, neighborhood, event, lag=k, **table_options)[keys + [covariate]],
+                on=keys, how="left",
+            )[covariate].to_numpy(dtype=float)
+            for k in range(max_lag + 1)
+        ]) if len(table) else np.zeros((0, max_lag + 1))
+        base = table[["cell", "start", "stop", "event", *strata]]
+        rows = []
+        for lo in range(max_lag + 1):
+            for hi in range(lo, max_lag + 1):
+                row = {"lo": lo, "hi": hi, "hazard_ratio": np.nan, "ci_lower": np.nan, "ci_upper": np.nan,
+                       "p": np.nan, "log_likelihood": np.nan}
+                try:
+                    data = base.assign(exposure=history[:, lo:hi + 1].mean(axis=1))
+                    fitter, summary = fit_hazard(data, ["exposure"], strata=strata, penalizer=penalizer)
+                    row.update(summary.iloc[0][["hazard_ratio", "ci_lower", "ci_upper", "p"]].to_dict())
+                    row["log_likelihood"] = float(fitter.log_likelihood_)
+                except Exception as e:
+                    logger.debug(f"No fit of the range [{lo}, {hi}]: {e}")
+                rows.append(row)
+        surface = pd.DataFrame(rows)
+        surface["delta"] = surface["log_likelihood"] - surface["log_likelihood"].max()
+        surface["in_region"] = surface["delta"] >= -drop
+        surface["n_cells"] = table["cell"].nunique()
+        surface["n_events"] = int(table["event"].sum())
+        if split_by is not None:
+            surface.insert(0, "condition", _condition_label(split_by, condition))
+        surfaces.append(surface)
+    return pd.concat(surfaces, ignore_index=True)
+
+
+def delay_range(surface: pd.DataFrame) -> pd.DataFrame:
+    """
+    The best range of delays of :func:`fit_delay_range` (and of each
+    condition), with the 95% interval of each of its ends: the extent of the
+    likelihood region along that end.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``lo`` and ``hi`` with ``lo_ci_lower``, ``lo_ci_upper``,
+        ``hi_ci_lower`` and ``hi_ci_upper``, and the fit of the best range
+        (``hazard_ratio``, ``ci_lower``, ``ci_upper``, ``p``).
+    """
+    fitted = surface.dropna(subset=["log_likelihood"])
+    if fitted.empty:
+        raise ValueError("No range of delays could be fitted.")
+    groups = fitted.groupby("condition", sort=False) if "condition" in fitted.columns else [(None, fitted)]
+    rows = []
+    for condition, group in groups:
+        best = group.loc[group["log_likelihood"].idxmax()]
+        region = group[group["in_region"]]
+        row = {} if condition is None else {"condition": condition}
+        row.update({
+            "lo": int(best["lo"]), "lo_ci_lower": int(region["lo"].min()), "lo_ci_upper": int(region["lo"].max()),
+            "hi": int(best["hi"]), "hi_ci_lower": int(region["hi"].min()), "hi_ci_upper": int(region["hi"].max()),
+            **best[["hazard_ratio", "ci_lower", "ci_upper", "p"]].to_dict(),
+        })
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def effect_of(ci_lower: float, ci_upper: float) -> str:
@@ -572,6 +1022,15 @@ def effect_of(ci_lower: float, ci_upper: float) -> str:
     if ci_upper < 1:
         return "lower hazard"
     return "no clear effect"
+
+
+def _condition_groups(table: pd.DataFrame, split_by: Optional[str]) -> list:
+    """``(value, rows)`` per value of ``split_by``; the whole table, under None, without it."""
+    return [(None, table)] if split_by is None else list(table.groupby(split_by, sort=True))
+
+
+def _condition_label(split_by: str, value) -> str:
+    return f"{split_by} = {format_condition(value)}"
 
 
 def format_condition(value) -> str:

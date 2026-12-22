@@ -9,6 +9,7 @@ Advanced
    create-characteristic-group-from-binary-classifications
    inject-metadata
    relate-contacts-to-an-event
+   test-attraction-or-chance
    train-a-segmentation-model-from-scratch
    train-an-event-detection-model
    transfer-a-segmentation-model
