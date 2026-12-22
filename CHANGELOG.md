@@ -141,6 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of integer movies, where it was rounded or wrapped around.
 - The isotropic intensities are measured without the local background corrections, which only
   rescale the pixels inside the cells: a circle or a ring mixed corrected and raw pixels.
+- `intensity_radial_gradient` gives NaN for a mask whose pixels are all at its edge, such as a
+  single pixel, instead of stopping the measurement of the position.
 - Preprocessing:
   - a cancelled or failed correction no longer leaves a truncated `Corrected_`
     stack, nor loses the previous one: every stack is written through a temporary

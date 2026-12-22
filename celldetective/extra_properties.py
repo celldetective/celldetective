@@ -588,6 +588,7 @@ def intensity_radial_gradient(
       of each pixel from the edge.
     - The x-values for the linear fit are reversed so that the origin is at the center.
     - A warning suppression is applied to ignore messages about poorly conditioned polynomial fits.
+    - The three values are NaN for a mask whose pixels are all at the edge, such as a single pixel.
 
     """
 
@@ -599,6 +600,11 @@ def intensity_radial_gradient(
 
     # intensities
     y = intensity_image[regionmask].flatten()
+
+    # Every pixel at the edge, as in a mask of a few pixels: there is no profile to fit. Padded,
+    # as a mask that fills its crop has no outside to measure a distance from.
+    if distance_transform_edt(np.pad(regionmask, 1)).max() <= 1:
+        return np.nan, np.nan, np.nan
 
     # distance to edge
     x = distance_transform_edt(regionmask.copy())
