@@ -291,6 +291,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It now defaults to `None`, which keeps the type on disk, as before.
 
 ### Fixed
+- A new installation on Python 3.10 or later crashed at startup: PyQt5 5.15.12, released on
+  2026-12-22, crashes as soon as an application starts. It is excluded, with the
+  PyQtWebEngine 5.15.8 released with it.
 - Windows: the software could crash without a message after the threshold segmentation
   window, the measurement or pair annotators, or the measurement settings were closed. Qt
   kept a pointer to some of their freed widgets, which Windows then read for its
