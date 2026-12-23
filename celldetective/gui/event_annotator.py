@@ -13,6 +13,7 @@ import numpy as np
 from matplotlib.cm import tab10
 from typing import Tuple, Any
 from celldetective.gui.annotator_common import (
+    UNOBSERVED_WARNING,
     AnimationMixin,
     EventAnnotationMixin,
     complete_event_columns,
@@ -21,6 +22,7 @@ from celldetective.gui.annotator_common import (
     prefill_class,
     signal_limits,
     split_by_frame,
+    warn,
 )
 from celldetective.utils.event_status import (
     color_events,
@@ -271,6 +273,9 @@ class EventAnnotator(EventAnnotationMixin, AnimationMixin, BaseAnnotator):
             if self.class_name.startswith("class_"):
                 label = self.class_name.replace("class_", "")
 
+            # Shifts made in a viewer closed since are still to be checked on saving.
+            shifted = self.plotter.shifted_tracks if self.plotter is not None else {}
+
             # Create with shared DF and callback
             self.plotter = InteractiveEventViewer(
                 self.trajectories_path,
@@ -279,8 +284,18 @@ class EventAnnotator(EventAnnotationMixin, AnimationMixin, BaseAnnotator):
                 callback=self.on_viewer_update,
                 parent=self,
             )
+            self.plotter.shifted_tracks = shifted
         self.plotter.show()
         self.plotter.activateWindow()
+
+    def del_event_class(self):
+        """Delete an event class, and close the viewer, which may be showing it."""
+
+        table = self.df_tracks
+        super().del_event_class()
+        if self.plotter is not None and self.df_tracks is not table:
+            # The table was replaced: a viewer left open would edit the old one.
+            self.plotter.close()
 
     def on_viewer_update(self):
         """Callback from interactive viewer to refresh annotator."""
@@ -608,8 +623,17 @@ class EventAnnotator(EventAnnotationMixin, AnimationMixin, BaseAnnotator):
         if self.selection:
             self.cancel_selection()
 
-        self.df_tracks = self.df_tracks.drop(
-            self.df_tracks[self.df_tracks[self.class_name] > 2].index
+        # Times shifted in the interactive viewer share this table.
+        if self.plotter is not None and self.plotter.resolve_shifted_times():
+            self.annotation_log.append(
+                "interactive viewer: shifted events at or before the first observed "
+                "frame made class 2"
+            )
+            warn(UNOBSERVED_WARNING.format(what="a track shifted in the viewer"))
+
+        # In place: an open interactive viewer keeps editing this same table.
+        self.df_tracks.drop(
+            index=self.df_tracks[self.df_tracks[self.class_name] > 2].index, inplace=True
         )
         self.df_tracks.to_csv(self.trajectories_path, index=False)
         logger.info("Table successfully exported...")

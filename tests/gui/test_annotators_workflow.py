@@ -208,6 +208,44 @@ class TestEventAnnotatorWorkflow:
         assert list(track0["status_lysis"]) == [0, 0, 1, 1, 1, 1]
         assert event_annotator.contrast_slider.value()[0] < event_annotator.contrast_slider.value()[1]
 
+    def test_shifts_of_the_interactive_viewer_are_checked_on_saving(self, event_annotator, position):
+        """After the viewer was closed and opened again, and after an earlier save."""
+
+        annotator = event_annotator
+        annotator.launch_interactive_viewer()
+        annotator.plotter.selected_tracks = {0}
+        annotator.plotter.shift_selected_times(-2)
+        annotator.plotter.close()
+        annotator.launch_interactive_viewer()
+        with patch("celldetective.gui.event_annotator.warn") as warned:
+            annotator.save_trajectories()
+        assert warned.called
+        assert set(read_table(position, "targets").query("TRACK_ID == 0")["class_lysis"]) == {2}
+
+        annotator.plotter.selected_tracks = {0}
+        annotator.plotter.set_class(0)
+        annotator.plotter.selected_tracks = {0}
+        annotator.plotter.shift_selected_times(4)
+        annotator.save_trajectories()
+        track0 = read_table(position, "targets").query("TRACK_ID == 0")
+        assert set(track0["class_lysis"]) == {0}
+        assert set(track0["t_lysis"]) == {3.0}
+        annotator.plotter.close()
+
+    def test_deleting_a_class_does_not_leave_the_viewer_on_the_old_table(self, event_annotator):
+        annotator = event_annotator
+        annotator.df_tracks["class_other"], annotator.df_tracks["t_other"] = 1, -1.0
+        annotator.class_choice_cb.addItem("class_other")
+        annotator.launch_interactive_viewer()
+        annotator.class_choice_cb.setCurrentText("class_other")
+        with patch("celldetective.gui.base_annotator.confirm", return_value=True):
+            annotator.del_class_btn.click()
+        assert "class_other" not in annotator.df_tracks.columns
+        assert not annotator.plotter.isVisible()
+        annotator.launch_interactive_viewer()
+        assert annotator.plotter.df is annotator.df_tracks
+        annotator.plotter.close()
+
     def test_correct_an_event_and_save(self, event_annotator, position):
         """A cell picked and annotated as an event at frame 3 is saved so."""
 
@@ -655,3 +693,47 @@ class TestInteractiveEventViewerWorkflow:
             viewer.save_changes()
         saved = read_table(position, "targets")
         assert set(saved["class_lysis"]) == {0}
+
+    def shift_and_save(self, viewer, steps):
+        """Shift track 0, whose event is at frame 2, then save."""
+
+        viewer.selected_tracks = {0}
+        for step in steps:
+            viewer.shift_selected_times(step)
+        with patch(
+            "celldetective.gui.interactive_timeseries_viewer.QMessageBox.information"
+        ) as information:
+            viewer.save_changes()
+        return information.call_args[0][2]
+
+    def test_time_shifted_to_the_first_frame_is_class_2_on_saving(self, viewer, position):
+        """Decision-0023 applies when the table is saved."""
+
+        viewer.df["status_lysis"] = (viewer.df["FRAME"] >= 2).astype(float)
+        viewer.status_col = "status_lysis"
+        message = self.shift_and_save(viewer, [-0.5] * 4)
+        assert "class 2" in message
+        track0 = read_table(position, "targets").query("TRACK_ID == 0")
+        assert set(track0["class_lysis"]) == {2}
+        assert set(track0["t_lysis"]) == {-1}
+        assert track0["status_lysis"].isna().all()
+
+    def test_each_shifted_event_type_is_checked_on_saving(self, viewer, position):
+        """The event type shown when saving is not the only one checked."""
+
+        viewer.df["class_other"], viewer.df["t_other"] = 0, 0.0
+        viewer.event_types["other"] = {"class": "class_other", "time": "t_other", "status": None}
+        viewer.selected_tracks = {0}
+        viewer.shift_selected_times(-2)
+        viewer.change_event_type("other")
+        self.shift_and_save(viewer, [])
+        table = read_table(position, "targets")
+        assert set(table.query("TRACK_ID == 0")["class_lysis"]) == {2}
+        assert set(table["class_other"]) == {0}  # never shifted
+
+    def test_time_shifted_past_the_first_frame_and_back_stays_an_event(self, viewer, position):
+        message = self.shift_and_save(viewer, [-0.5] * 6 + [0.5] * 6)
+        assert "class 2" not in message
+        track0 = read_table(position, "targets").query("TRACK_ID == 0")
+        assert set(track0["class_lysis"]) == {0}
+        assert set(track0["t_lysis"]) == {2.0}

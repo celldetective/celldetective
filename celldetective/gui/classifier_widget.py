@@ -27,7 +27,7 @@ from celldetective.exceptions import EmptyQueryError, MissingColumnsError, Query
 from celldetective.gui.gui_utils import color_from_status
 from celldetective.gui.base.help_panel import HelpButton, open_help
 from celldetective.gui.base.figure_canvas import FigureCanvas
-from celldetective.gui.base.components import CelldetectiveWidget
+from celldetective.gui.base.components import CelldetectiveWidget, generic_message
 import logging
 from celldetective import get_software_location
 from celldetective.measure import (
@@ -563,6 +563,11 @@ class ClassifierWidget(CelldetectiveWidget):
         """
         Submit the classification and save the results.
         """
+
+        if not self.name_le.text().strip():
+            # "class_" alone would write over the columns of the unnamed event ("class").
+            generic_message("Please give a name to the classification.", "warning")
+            return None
 
         self.auto_close = True
         self.apply_property_query()

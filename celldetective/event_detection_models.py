@@ -82,7 +82,13 @@ from tensorflow.keras.models import clone_model, load_model
 from tensorflow.keras.losses import MeanSquaredError
 
 from celldetective.utils.dataset_helpers import compute_weights, train_test_split
-from celldetective.utils.signal_windowing import ELSE, EVENT, truncate_training_signals
+from celldetective.utils.signal_windowing import (
+    ELSE,
+    EVENT,
+    PADDING_EDGE,
+    hold_track_edges,
+    truncate_training_signals,
+)
 from celldetective.utils.plots.regression import regression_plot
 from celldetective.log_manager import get_logger
 
@@ -518,7 +524,7 @@ class SignalDetectionModel(object):
         logger.info(f"Found {len(self.list_of_sets)} datasets...")
 
         self.prepare_sets()
-        self.train_generic()
+        self.train_generic(padding=PADDING_EDGE)
 
     def fit(
         self,
@@ -769,12 +775,18 @@ class SignalDetectionModel(object):
 
         self.train_generic()
 
-    def train_generic(self):
+    def train_generic(self, padding: Optional[str] = None):
         """
         Orchestrates the training process for both classifier and regressor models.
 
         This method handles the creation of the model folder, training of both models, saving of the
         configuration, and cleanup of memory resources after training.
+
+        Parameters
+        ----------
+        padding : str, optional
+            How the training signals were filled outside each track, recorded for inference. None when
+            it is not known, as for the arrays given to `fit`.
         """
 
         if not os.path.exists(self.model_folder):
@@ -792,6 +804,8 @@ class SignalDetectionModel(object):
             "normalization_values": self.normalization_values,
             "normalization_clip": self.normalization_clip,
         }
+        if padding is not None:
+            config_input["padding"] = padding
         # The frame interval of the training sets, when they record it, so that
         # inference can warn on another frame rate.
         intervals = sorted(getattr(self, "frame_intervals", set()))
@@ -1863,6 +1877,8 @@ class SignalDetectionModel(object):
                     signals_recast[k, timeline, i] = signal_dataset[k][
                         selected_signals[i]
                     ]
+                    if len(timeline) > 0:
+                        hold_track_edges(signals_recast[k, :, i], timeline)
                 except KeyError:
                     logger.warning(
                         f"Attribute {selected_signals[i]!r} matched to {self.channel_option[i]!r} not found in annotation."
