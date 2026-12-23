@@ -735,6 +735,22 @@ class TestClassifierWidgetUI:
 
         widget.close()
 
+    def test_empty_name_is_refused(self, qtbot, widget_data, monkeypatch):
+        """``class_`` alone stands for the unnamed event, which would be overwritten."""
+        messages = []
+        monkeypatch.setattr(
+            "celldetective.gui.classifier_widget.generic_message",
+            lambda message, kind="info": messages.append(message),
+        )
+        widget = ClassifierWidget(MockParentChain(widget_data))
+        qtbot.addWidget(widget)
+        before = widget.df.copy()
+        widget.property_query_le.setText("area > 0")
+        widget.name_le.setText(" ")
+        widget.submit_classification()
+        assert messages
+        pd.testing.assert_frame_equal(widget.df, before)
+
     def test_name_line_edit(self, qtbot, widget_data):
         """Test that class name line edit can be changed."""
         parent = MockParentChain(widget_data, mode="targets")

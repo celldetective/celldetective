@@ -195,10 +195,39 @@ def hold_track_edges(signal: np.ndarray, frames: np.ndarray) -> None:
         skipped: the nearest measured value is repeated over them.
     """
 
-    observed = np.flatnonzero(~np.isnan(signal[int(np.min(frames)) : int(np.max(frames)) + 1]))
+    first, last = int(np.min(frames)), int(np.max(frames))
+    observed = np.flatnonzero(~np.isnan(signal[first : last + 1]))
     if len(observed) == 0:
         return
-    start = int(np.min(frames)) + int(observed[0])
-    end = int(np.min(frames)) + int(observed[-1])
+    start, end = first + int(observed[0]), first + int(observed[-1])
     signal[:start] = signal[start]
     signal[end + 1 :] = signal[end]
+
+
+def lay_out_track(
+    signal: np.ndarray, frames: np.ndarray, values: np.ndarray, padding: Optional[str] = None
+) -> None:
+    """
+    Write a track on the frame axis, in place, and fill the frames outside it as
+    the model reading it was trained.
+
+    Parameters
+    ----------
+    signal : ndarray
+        One channel of a track laid out on the frame axis, zeros at first.
+    frames : ndarray of int
+        The frames where the track is observed.
+    values : ndarray
+        The value of the channel at each of these frames.
+    padding : str, optional
+        The ``padding`` of the model's config. With `PADDING_EDGE`, the first and
+        last values are repeated outside the track. Without it, the frames before
+        the track stay at zero and the last value is held after it.
+    """
+
+    if len(frames) == 0:
+        return
+    signal[frames] = values
+    signal[int(np.max(frames)) :] = values[-1]
+    if padding == PADDING_EDGE:
+        hold_track_edges(signal, frames)

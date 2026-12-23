@@ -4,7 +4,6 @@ import json
 import os
 import sys
 
-import numpy as np
 import pandas as pd
 
 here = os.environ.get("CELLDETECTIVE_EVAL_DIR", os.getcwd())  # the data and the results

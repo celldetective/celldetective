@@ -308,6 +308,42 @@ def test_analyze_pair_signals_without_recorded_populations(monkeypatch, tmp_path
     assert any("several combinations" in w for w in warnings)
 
 
+def test_warning_when_one_named_population_leaves_several_combinations(monkeypatch):
+    import celldetective.signals as signals
+
+    warnings = []
+    monkeypatch.setattr(signals.logger, "warning", warnings.append)
+    pairs = pd.DataFrame(
+        pair_rows("targets", "effectors", 5) + pair_rows("targets", "targets", 5)
+        + pair_rows("effectors", "targets", 5)
+    ).add_prefix("pair_")
+    assert signals._pairs_read_by_model(pairs, "targets", None).sum() == 40
+    assert any("several combinations" in w for w in warnings)
+    warnings.clear()
+    assert signals._pairs_read_by_model(pairs, "targets", "effectors").sum() == 20
+    assert not warnings
+
+
+def test_analyze_pair_signals_with_populations_named_by_digits(monkeypatch, tmp_path):
+    """A table read from a csv holds such names as numbers."""
+
+    use_stub_model(
+        monkeypatch, tmp_path, config(reference_population="1", neighbor_population="2")
+    )
+    out = analyze_pairs(pd.DataFrame(pair_rows(1, 2, 5) + pair_rows(2, 1, 12)))
+    assert per_combination(out, "t_death") == {(1, 2): 5, (2, 1): -1}
+
+
+def test_pair_detection_at_a_position_needs_populations(monkeypatch, tmp_path):
+    import celldetective.signals as signals
+
+    use_stub_model(monkeypatch, tmp_path, config())
+    monkeypatch.setattr(signals, "get_position_pickle", lambda pos, population: population)
+    monkeypatch.setattr(signals, "get_position_table", lambda pos, population: pd.DataFrame())
+    with pytest.raises(ValueError, match="choose the reference and neighbor populations"):
+        signals.analyze_pair_signals_at_position(str(tmp_path), "stub")
+
+
 def test_analyze_pair_signals_on_populations_chosen_by_the_user(monkeypatch, tmp_path):
     """A model can be deployed on other populations: those pairs are predicted, the
     pairs it was trained on are left alone, and a warning asks to check the traces."""
@@ -403,6 +439,25 @@ def test_training_repeats_the_first_and_last_values_of_a_track():
     owner = SimpleNamespace(n_channels=1, model_signal_length=16, channel_option=["PI"])
     signals, _, _ = SignalDetectionModel.cast_signals_into_training_data(owner, dataset, ["PI"], 10)
     assert signals[0, :, 0].tolist() == [5, 5, 5, 5, 6, 7, 8, 8, 8, 8]
+
+
+def test_padding_is_recorded_only_when_known(tmp_path):
+    """The arrays given to `fit` are not padded by the software: nothing is recorded."""
+
+    import json
+    from types import SimpleNamespace
+
+    from celldetective.event_detection_models import SignalDetectionModel
+
+    owner = SimpleNamespace(
+        model_folder=str(tmp_path), channel_option=["PI"], model_signal_length=16, label="e",
+        normalize=True, normalization_percentile=None, normalization_values=None,
+        normalization_clip=None, train_classifier=lambda: None, train_regressor=lambda: None,
+    )
+    for given, expected in (({}, None), ({"padding": "edge"}, "edge")):
+        SignalDetectionModel.train_generic(owner, **given)
+        recorded = json.loads((tmp_path / "config_input.json").read_text())
+        assert recorded.get("padding") == expected
 
 
 @pytest.mark.parametrize("padding", [None, "edge"])

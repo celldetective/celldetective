@@ -11,8 +11,6 @@ import subprocess
 import sys
 import time
 
-import numpy as np
-
 HERE = os.environ.get("CELLDETECTIVE_EVAL_DIR", os.getcwd())  # the data and the results
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 WORKTREE = sys.argv[1]

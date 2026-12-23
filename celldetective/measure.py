@@ -51,6 +51,11 @@ from celldetective.utils.data_cleaning import (
 from celldetective.utils.image_cleaning import interpolate_nan
 from celldetective.preprocessing import field_correction
 from celldetective.log_manager import get_logger
+from celldetective.utils.event_status import (
+    event_columns,
+    first_observed_frames,
+    write_event_status,
+)
 from celldetective.utils.signal_windowing import ELSE, EVENT, NO_EVENT
 import pandas as pd
 
@@ -1494,8 +1499,6 @@ def _start_event_classification(
     Returns the status and time columns, and the rows of tracks to classify.
     """
 
-    from celldetective.utils.event_status import event_columns
-
     _check_pre_event(df, pre_event)
     time_attr, stat_col = event_columns(class_attr)
     df["inst_" + stat_col] = df[stat_col].copy()
@@ -1504,8 +1507,6 @@ def _start_event_classification(
     in_scope = pd.Series(True, index=df.index)
     if {"t_firstdetection", "status_firstdetection"} & set(df.columns):
         # Extrapolated rows before the first detection, with or without a pre-event.
-        from celldetective.utils.event_status import first_observed_frames
-
         hidden |= df["FRAME"] < first_observed_frames(df, _track_keys(df))
     if pre_event is not None:
         hidden |= df["FRAME"] <= df["t_" + pre_event]
@@ -1605,8 +1606,6 @@ def _finalize_event_status(
     Rebuild the status from the class and time of each track (Decision-0021),
     and leave it NaN before the pre-event. ``df`` is modified in place.
     """
-
-    from celldetective.utils.event_status import event_columns, write_event_status
 
     write_event_status(df, class_attr, event_columns(class_attr)[0], stat_col, keys=keys)
     if pre_event is not None:
@@ -1719,8 +1718,6 @@ def estimate_time(
 
     keys = _track_keys(df)
     df = df.sort_values(by=keys, ignore_index=True, kind="stable")
-    from celldetective.utils.event_status import event_columns
-
     time_col, status_col = event_columns(class_attr)
     observed = _observed_rows(df, keys, status_col, df[class_attr].isin(class_of_interest))
     summary = _observed_tracks(observed, keys, status_col)
@@ -1792,8 +1789,6 @@ def interpret_track_classification(
 
     if "TRACK_ID" not in df.columns:
         raise KeyError("Please provide tracked data...")
-    from celldetective.utils.event_status import event_columns
-
     status_col = event_columns(class_attr)[1]
     if status_col not in df.columns:
         df.loc[:, status_col] = df.loc[:, class_attr]

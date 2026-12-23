@@ -78,7 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose tables it reads: by default those it was trained on, or others chosen in
   the interactions panel, with a warning to check that the time series look
   similar. Pairs of other populations keep what they had. A model that does not
-  record its populations is applied to every combination, with a warning.
+  record its populations asks to choose them in the panel; called directly on
+  tables (`analyze_pair_signals`), it is applied to every combination, with a
+  warning.
 - `log_pairs.txt` now holds the warnings and errors of a pair run, not only its
   header lines.
 - Event annotator: creating a new event class crashed (`AttributeError`).

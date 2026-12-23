@@ -524,7 +524,7 @@ class SignalDetectionModel(object):
         logger.info(f"Found {len(self.list_of_sets)} datasets...")
 
         self.prepare_sets()
-        self.train_generic()
+        self.train_generic(padding=PADDING_EDGE)
 
     def fit(
         self,
@@ -775,12 +775,18 @@ class SignalDetectionModel(object):
 
         self.train_generic()
 
-    def train_generic(self):
+    def train_generic(self, padding: Optional[str] = None):
         """
         Orchestrates the training process for both classifier and regressor models.
 
         This method handles the creation of the model folder, training of both models, saving of the
         configuration, and cleanup of memory resources after training.
+
+        Parameters
+        ----------
+        padding : str, optional
+            How the training signals were filled outside each track, recorded for inference. None when
+            it is not known, as for the arrays given to `fit`.
         """
 
         if not os.path.exists(self.model_folder):
@@ -797,8 +803,9 @@ class SignalDetectionModel(object):
             "normalization_percentile": self.normalization_percentile,
             "normalization_values": self.normalization_values,
             "normalization_clip": self.normalization_clip,
-            "padding": PADDING_EDGE,
         }
+        if padding is not None:
+            config_input["padding"] = padding
         # The frame interval of the training sets, when they record it, so that
         # inference can warn on another frame rate.
         intervals = sorted(getattr(self, "frame_intervals", set()))

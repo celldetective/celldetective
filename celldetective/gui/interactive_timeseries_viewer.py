@@ -77,7 +77,8 @@ class InteractiveEventViewer(QDialog, Styles):
         self.event_label = event_label
         self.callback = callback
         self.selected_tracks = set()
-        self.shifted_tracks = set()
+        # Tracks shifted since the last save, by the columns of their event.
+        self.shifted_tracks = {}
         self.setWindowTitle("Interactive Event Viewer")
         self.resize(800, 600)
 
@@ -338,20 +339,23 @@ class InteractiveEventViewer(QDialog, Styles):
 
         mask = self.df[self.track_col].isin(self.selected_tracks)
         self.df.loc[mask, self.time_col] += step
-        self.shifted_tracks |= self.selected_tracks
-        self._rewrite_status(mask)
+        event = (self.class_col, self.time_col, self.status_col)
+        self.shifted_tracks.setdefault(event, set()).update(self.selected_tracks)
+        self._rewrite_status(mask, *event)
 
         self.plot_signals()
         self.notify_update()
 
-    def _rewrite_status(self, mask: pd.Series) -> None:
+    def _rewrite_status(
+        self, mask: pd.Series, class_col: str, time_col: str, status_col: Optional[str]
+    ) -> None:
         """Fill the status of the rows from their class and time."""
 
-        if self.status_col and self.status_col in self.df.columns:
+        if status_col and status_col in self.df.columns:
             rows = self.df.loc[mask]
-            self.df.loc[mask, self.status_col] = event_status(
-                rows[self.class_col].to_numpy(),
-                rows[self.time_col].to_numpy(),
+            self.df.loc[mask, status_col] = event_status(
+                rows[class_col].to_numpy(),
+                rows[time_col].to_numpy(),
                 rows[self.time_axis_col].to_numpy(),
             )
 
@@ -359,7 +363,8 @@ class InteractiveEventViewer(QDialog, Styles):
         """
         Make class 2 the shifted events left at or before the first observed frame
         (Decision-0023). This is done on saving, not on each key press, so that a
-        time moved past the first frame and back stays an event.
+        time moved past the first frame and back stays an event. Each event type
+        shifted since the last save is checked, not only the one shown.
 
         Returns
         -------
@@ -367,18 +372,20 @@ class InteractiveEventViewer(QDialog, Styles):
             The number of tracks made class 2.
         """
 
-        if not self.shifted_tracks:
-            return 0
-        mask = self.df[self.track_col].isin(self.shifted_tracks)
-        n_unobserved = resolve_unobserved_events(
-            self.df,
-            self.class_col,
-            self.time_col,
-            keys=self.track_col,
-            frame_name=self.time_axis_col,
-            rows=mask,
-        )
-        self._rewrite_status(mask)
+        n_unobserved = 0
+        for (class_col, time_col, status_col), tracks in self.shifted_tracks.items():
+            if class_col not in self.df.columns or time_col not in self.df.columns:
+                continue  # the event class was deleted in the annotator
+            mask = self.df[self.track_col].isin(tracks)
+            n_unobserved += resolve_unobserved_events(
+                self.df,
+                class_col,
+                time_col,
+                keys=self.track_col,
+                frame_name=self.time_axis_col,
+                rows=mask,
+            )
+            self._rewrite_status(mask, class_col, time_col, status_col)
         self.shifted_tracks.clear()
         return n_unobserved
 

@@ -2,6 +2,7 @@
 
 Numpy array types are restored; every other global becomes an inert placeholder.
 """
+import os
 import pickle
 import sys
 
@@ -43,6 +44,6 @@ for path in sys.argv[1:]:
         reader(f)
         data = Inert(f, encoding="latin1").load()
     data = data.item() if isinstance(data, np.ndarray) and data.shape == () else data
-    print(path.split("/")[-2])
+    print(os.path.basename(os.path.dirname(os.path.abspath(path))))
     for key, value in data.items():
         show(key, value)

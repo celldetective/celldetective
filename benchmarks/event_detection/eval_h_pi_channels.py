@@ -19,10 +19,11 @@ pairs = itertools.product(
     ["dead_nuclei_channel_circle_10_mean", "dead_nuclei_channel_mean"],
     ["live_nuclei_channel_circle_10_mean", "live_nuclei_channel_mean"],
 )
+dataset = list(movies("db-si-NucPI"))
 for columns in pairs:
     collected = []
     by_movie = {}
-    for movie, ds in movies("db-si-NucPI"):
+    for movie, ds in dataset:
         df = table(ds, list(columns))
         resolve_unobserved_events(df, "class_truth", "t_truth")
         out, _, (class_col, time_col, _) = detect_events_with_model(df, model, selected_signals=list(columns))

@@ -42,8 +42,7 @@ from celldetective.utils.event_status import (
     write_resolved_event_status,
 )
 from celldetective.utils.signal_windowing import (
-    PADDING_EDGE,
-    hold_track_edges,
+    lay_out_track,
     predict_events_sliding_window,
 )
 from math import floor
@@ -135,12 +134,9 @@ def _pairs_read_by_model(
             continue
         population_columns.append(column)
         if population is not None:
-            in_scope &= pairs[column] == population
-    if (
-        in_scope.all()
-        and population_columns
-        and len(pairs[population_columns].drop_duplicates()) > 1
-    ):
+            # Names made of digits are read back from the table as numbers.
+            in_scope &= pairs[column].astype(str) == str(population)
+    if population_columns and len(pairs.loc[in_scope, population_columns].drop_duplicates()) > 1:
         logger.warning(
             "This model does not record the populations it was trained on, and the "
             "pair table holds several combinations: it is applied to each of them, "
@@ -298,11 +294,8 @@ def detect_events_with_model(
     for i, (tid, group) in enumerate(groups):
         frames = group[time_col_name].to_numpy().astype(int)
         values = group[selected_signals].to_numpy()
-        signals[i, frames, :] = values
-        signals[i, frames.max() :, :] = values[-1]
-        if config.get("padding") == PADDING_EDGE:
-            for j in range(signals.shape[-1]):
-                hold_track_edges(signals[i, :, j], frames)
+        for j in range(signals.shape[-1]):
+            lay_out_track(signals[i, :, j], frames, values[:, j], config.get("padding"))
         if progress is not None:
             progress(i + 1, len(tracks))
 
@@ -589,8 +582,13 @@ def analyze_pair_signals_at_position(
     with open(model_config_path) as f:
         model_config = json.load(f)
 
-    reference_population = reference_population or model_config["reference_population"]
-    neighbor_population = neighbor_population or model_config["neighbor_population"]
+    reference_population = reference_population or model_config.get("reference_population")
+    neighbor_population = neighbor_population or model_config.get("neighbor_population")
+    if reference_population is None or neighbor_population is None:
+        raise ValueError(
+            f"The model {model} does not record the populations it was trained on: "
+            f"choose the reference and neighbor populations to apply it to."
+        )
 
     if dataframes.get(reference_population) is None:
         logger.error(
@@ -823,12 +821,7 @@ def analyze_pair_signals(
 
         for j, col in enumerate(selected_signals):
             if col.startswith("pair_"):
-                signal = group[col].to_numpy()
-                if len(pair_frames) > 0:
-                    signals[i, pair_frames, j] = signal
-                    signals[i, int(max(pair_frames)) :, j] = signal[-1]
-                    if config.get("padding") == PADDING_EDGE:
-                        hold_track_edges(signals[i, :, j], pair_frames)
+                signal, timeline = group[col].to_numpy(), pair_frames
             elif col.startswith("reference_"):
                 signal = trajectories_reference_clean.loc[
                     reference_filter, col
@@ -836,11 +829,6 @@ def analyze_pair_signals(
                 timeline = trajectories_reference_clean.loc[
                     reference_filter, "reference_FRAME"
                 ].to_numpy().astype(int)
-                if len(timeline) > 0:
-                    signals[i, timeline, j] = signal
-                    signals[i, int(max(timeline)) :, j] = signal[-1]
-                    if config.get("padding") == PADDING_EDGE:
-                        hold_track_edges(signals[i, :, j], timeline)
             elif col.startswith("neighbor_"):
                 signal = trajectories_neighbors_clean.loc[
                     neighbor_filter, col
@@ -848,11 +836,9 @@ def analyze_pair_signals(
                 timeline = trajectories_neighbors_clean.loc[
                     neighbor_filter, "neighbor_FRAME"
                 ].to_numpy().astype(int)
-                if len(timeline) > 0:
-                    signals[i, timeline, j] = signal
-                    signals[i, int(max(timeline)) :, j] = signal[-1]
-                    if config.get("padding") == PADDING_EDGE:
-                        hold_track_edges(signals[i, :, j], timeline)
+            else:
+                continue
+            lay_out_track(signals[i, :, j], timeline, signal, config.get("padding"))
 
     model = SignalDetectionModel(pretrained=complete_path)
     logger.debug(f"Signal shape: {signals.shape}")
