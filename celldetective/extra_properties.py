@@ -47,7 +47,8 @@ There are three valid signatures depending on whether the function needs the int
 
 **Arguments:**
 
-*   **regionmask** (*ndarray*): A binary mask of the object (cell) within its bounding box.
+*   **regionmask** (*ndarray*): A binary mask of the object (cell) within its bounding box. The box stops at the cell, whose sides touch the border of the array: use ``celldetective.utils.masks.distance_to_edge(regionmask, cut_sides)`` for distances to the edge.
+*   **cut_sides** (*tuple, optional*): If present, receives which sides of the box are on the border of the image, ``((top, bottom), (left, right))``: a cell cut there has no edge on that side. Give it the default ``((False, False), (False, False))``.
 *   **intensity_image** (*ndarray*): The intensity image crop. **Note:** Unlike scikit-image's ``regionprops``, this image is *not* masked — the background is not zeroed — allowing threshold-based analysis within the bounding box.
 *   **target_channel** (*str, optional*): If present, its **default value** names the channel this function applies to. Do not pass it explicitly — it is read by the framework via ``inspect.signature``.
 *   **kwargs**: Additional keyword arguments may be passed by the system.
@@ -100,9 +101,9 @@ Authored by R. Torro, K. Dervanova, L. Limozin
 import warnings
 
 import numpy as np
-from scipy.ndimage import distance_transform_edt, center_of_mass, binary_erosion
+from scipy.ndimage import center_of_mass, binary_erosion
 from scipy.stats import skew, kurtosis
-from celldetective.utils.masks import contour_of_instance_segmentation
+from celldetective.utils.masks import distance_to_edge
 from celldetective.utils.image_cleaning import interpolate_nan
 import skimage.measure as skm
 from celldetective.utils.mask_cleaning import fill_label_holes
@@ -488,7 +489,9 @@ def intensity_center_of_mass_displacement(
 
 
 def intensity_center_of_mass_displacement_edge(
-    regionmask: np.ndarray, intensity_image: np.ndarray
+    regionmask: np.ndarray,
+    intensity_image: np.ndarray,
+    cut_sides: Tuple = ((False, False), (False, False)),
 ) -> Tuple[float, float, float, float]:
     """
     Computes displacement of center of mass relative to the edge of the region.
@@ -499,6 +502,9 @@ def intensity_center_of_mass_displacement_edge(
         Binary mask of the region of interest.
     intensity_image : ndarray
         Intensity image.
+    cut_sides : tuple, optional
+        Sides of the crop on the border of the image, ``((top, bottom), (left, right))``, filled in
+        by the measurements. The cell goes on beyond them, so they are not edges.
 
     Returns
     -------
@@ -510,7 +516,7 @@ def intensity_center_of_mass_displacement_edge(
     if np.any(intensity_image != intensity_image):
         intensity_image = interpolate_nan(intensity_image.copy())
 
-    edge_mask = contour_of_instance_segmentation(regionmask, 3)
+    edge_mask = regionmask * (distance_to_edge(regionmask, cut_sides) <= 3)
 
     if not np.all(intensity_image.flatten() == 0) and np.sum(edge_mask) > 0:
 
@@ -551,7 +557,9 @@ def intensity_center_of_mass_displacement_edge(
 
 
 def intensity_radial_gradient(
-    regionmask: np.ndarray, intensity_image: np.ndarray
+    regionmask: np.ndarray,
+    intensity_image: np.ndarray,
+    cut_sides: Tuple = ((False, False), (False, False)),
 ) -> Tuple[float, float, float]:
     """
     Determines whether the intensity follows a radial gradient from the center to the edge of the cell.
@@ -567,6 +575,9 @@ def intensity_radial_gradient(
     intensity_image : ndarray
             A 2D array of the same shape as `regionmask`, representing the intensity
             values associated with the region.
+    cut_sides : tuple, optional
+            Sides of the crop on the border of the image, ``((top, bottom), (left, right))``,
+            filled in by the measurements. The cell goes on beyond them, so they are not edges.
 
     Returns
     -------
@@ -584,10 +595,12 @@ def intensity_radial_gradient(
     Notes
     -----
     - If the `intensity_image` contains NaN values, they are interpolated using `interpolate_nan()`.
-    - The Euclidean distance transform (`distance_transform_edt`) is used to compute the distance
+    - The Euclidean distance transform (`distance_to_edge`) is used to compute the distance
       of each pixel from the edge.
     - The x-values for the linear fit are reversed so that the origin is at the center.
     - A warning suppression is applied to ignore messages about poorly conditioned polynomial fits.
+    - The three values are NaN for a mask whose pixels are all at the edge, such as a single pixel,
+      or that fills the image.
 
     """
 
@@ -600,10 +613,12 @@ def intensity_radial_gradient(
     # intensities
     y = intensity_image[regionmask].flatten()
 
-    # distance to edge
-    x = distance_transform_edt(regionmask.copy())
-    x = x[regionmask].flatten()
-    x = max(x) - x  # origin at center of cells
+    to_edge = distance_to_edge(regionmask, cut_sides)[regionmask]
+    if to_edge.max() <= 1 or not np.isfinite(to_edge.max()):
+        # Every pixel is at the edge, as in a mask of a few pixels, or no edge is visible: there
+        # is no profile to fit.
+        return np.nan, np.nan, np.nan
+    x = to_edge.max() - to_edge  # origin at center of cells
 
     params = np.polyfit(x, y, 1)
     line = np.poly1d(params)

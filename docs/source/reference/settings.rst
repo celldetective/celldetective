@@ -386,7 +386,7 @@ Accessible via the **Preprocessing** module.
     *   **Divide**: Divide the image by the background (flat-field correction).
 
 *   **Clip**: (Subtract mode only) Clip negative values to zero after subtraction.
-*   **Offset**: Camera black level/offset. Subtracted prior to background estimation.
+*   **Offset**: Camera black level. Taken off both the image and the background, by the model fit, the model-free and the local corrections alike: a division gives ``(image - offset) / (background - offset)``. A subtraction cancels it, so the field is only available for a division, or for a model-free correction optimized for each frame.
 *   **Interpolate NaNs**: Fill missing or NaN pixels using neighboring values.
 
 **Background Correction**
@@ -417,6 +417,8 @@ Accessible via the **Preprocessing** module.
 **Local Correction**
 
 *   **Distance**: The radial distance (in pixels) from the cell mask boundary used to estimate local background.
+
+A local correction only rescales the pixels inside the cell masks. The isotropic measurements, which also cover the pixels around the cells, are made without it: only a model fit correction applies to them.
 *   **Model**: ``mean`` or ``median`` of intensity within the boundary band.
 
 **Channel Offset**
@@ -433,6 +435,7 @@ The drift is estimated on one channel by Fourier phase cross-correlation and the
 *   **Tukey α**: Fraction of the disk smoothly faded to zero at its edge, between ``0`` (no taper) and ``1`` (Hann window). Default ``0.25``.
 *   **Upsampling**: Sub-pixel precision factor: shifts are measured to 1/upsampling of a pixel (default ``10``).
 *   **Downscale**: Block-averaging factor applied to the registration channel before the correlation; the rescaled shift is applied at full resolution (default ``1``, no downscaling).
+*   **Flatten**: Radius (in pixels) of the Gaussian blur subtracted from the registration channel before the correlation, so that uneven illumination does not hide the drift. ``0`` disables it (default ``20``).
 *   **Reference**: ``previous`` correlates each frame with the previous one and accumulates the shifts (default); ``first`` correlates each frame with the first frame.
 
 .. _ref_signal_settings:

@@ -6,6 +6,7 @@ from PyQt5.QtWidgets import QMessageBox
 
 from PyQt5.QtGui import QIntValidator
 
+from celldetective.gui.base.utils import disconnect_slots
 from celldetective.gui.layouts.model_fit_layout import BackgroundFitCorrectionLayout
 from celldetective import get_logger
 
@@ -51,7 +52,7 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
         ]
         self.threshold_le.setValidator(QIntValidator())
 
-        self.threshold_viewer_btn.disconnect()
+        disconnect_slots(self.threshold_viewer_btn.clicked)
         self.threshold_viewer_btn.clicked.connect(self.set_distance_graphically)
 
         self.corrected_stack_viewer.hide()
@@ -112,28 +113,21 @@ class LocalCorrectionLayout(BackgroundFitCorrectionLayout):
             )
             self.viewer.show()
 
-    def generate_instructions(self):
-        """Generate the instructions dictionary."""
+    def generate_instructions(self) -> bool:
+        """
+        Generate the instructions dictionary.
 
-        if self.operation_layout.subtract_btn.isChecked():
-            operation = "subtract"
-        else:
-            operation = "divide"
-            clip = None
+        Returns
+        -------
+        bool
+            False if the distance or offset is invalid, in which case a warning is shown.
+        """
 
-        if (
-            self.operation_layout.clip_btn.isChecked()
-            and self.operation_layout.subtract_btn.isChecked()
-        ):
-            clip = True
-        else:
-            clip = False
+        if not super().generate_instructions():
+            return False
 
-        self.instructions = {
-            "target_channel": self.channels_cb.currentText(),
-            "correction_type": "local",
-            "model": self.models_cb.currentText(),
-            "distance": int(self.threshold_le.get_threshold()),
-            "operation": operation,
-            "clip": clip,
-        }
+        # The threshold field holds the distance, and nothing is fitted to downsample.
+        del self.instructions["downsample"]
+        self.instructions["distance"] = int(self.instructions.pop("threshold_on_std"))
+        self.instructions["correction_type"] = "local"
+        return True

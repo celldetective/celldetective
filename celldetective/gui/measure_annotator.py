@@ -12,7 +12,6 @@ from matplotlib.axes import Axes
 from typing import List, Optional, Union, Any
 import numpy as np
 import pandas as pd
-import os
 from matplotlib.cm import tab10
 from celldetective.gui.base.sliders import QLabeledDoubleSlider
 from superqt.fonticon import icon
@@ -31,12 +30,12 @@ from celldetective.gui.annotator_common import (
     save_dataset,
     set_toggle_icon,
     split_by_frame,
-    warn,
 )
 from celldetective.gui.base_annotator import BaseAnnotator
 from celldetective.gui.viewers.contour_viewer import CellEdgeVisualizer
 from celldetective.gui.base.components import CelldetectiveWidget
 from celldetective.gui.base.figure_canvas import FigureCanvas
+from celldetective.gui.base.utils import disconnect_slots
 from celldetective.gui.gui_utils import color_from_state, ExportPlotBtn
 from celldetective.utils.image_loaders import locate_labels
 from celldetective.utils.data_cleaning import extract_identity_col
@@ -140,6 +139,9 @@ class AnnotatorStackVisualizer(CellEdgeVisualizer):
 
 class MeasureAnnotator(BaseAnnotator):
 
+    # Measurement writes the table too: tracks are not needed.
+    missing_table_hint = "Measure or track the {mode} first."
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """
         Initialize the MeasureAnnotator.
@@ -192,10 +194,7 @@ class MeasureAnnotator(BaseAnnotator):
         Locate the tracks.
         """
 
-        if not os.path.exists(self.trajectories_path):
-            warn("The trajectories cannot be detected.")
-            self.proceed = False
-            self.close()
+        if self._table_missing():
             return
 
         self.annotation_log = []
@@ -306,12 +305,12 @@ class MeasureAnnotator(BaseAnnotator):
         self.add_class_btn.setToolTip("Add a new characteristic group")
         self.del_class_btn.setToolTip("Delete a characteristic group")
 
-        self.export_btn.disconnect()
+        disconnect_slots(self.export_btn.clicked)
         self.export_btn.clicked.connect(self.export_measurements)
 
     def update_class_cb(self) -> None:
         """Update class combo box."""
-        self.class_choice_cb.disconnect()
+        disconnect_slots(self.class_choice_cb.currentIndexChanged)
         self.class_choice_cb.clear()
         self.class_cols = self.group_columns(self.df_tracks.columns)
         self.class_choice_cb.addItems(self.class_cols)
@@ -804,6 +803,7 @@ class MeasureAnnotator(BaseAnnotator):
             return
 
         self.df_tracks.loc[:, self.target_class] = 0
+        self.mark_table_changed()
 
         self.update_class_cb()
 

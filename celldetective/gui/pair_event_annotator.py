@@ -17,6 +17,7 @@ from celldetective.gui.base.components import (
     CelldetectiveWidget,
 )
 from celldetective.gui.base.utils import (
+    disconnect_slots,
     center_window,
     flush_layout_events,
 )
@@ -480,10 +481,7 @@ class PairEventAnnotator(
                 self.compute_status_and_colors_neighbor,
             ),
         ):
-            try:
-                combo.disconnect()
-            except TypeError:
-                pass  # No connection to remove.
+            disconnect_slots(combo.currentIndexChanged)
             combo.clear()
             combo.addItems(event_class_columns(self.dataframes[population].columns))
             combo.currentIndexChanged.connect(slot)
@@ -504,6 +502,7 @@ class PairEventAnnotator(
             ),
             errors="ignore",
         )
+        self.mark_table_changed()
         self.relative_class_choice_cb.removeItem(
             self.relative_class_choice_cb.findText(class_to_delete)
         )
@@ -535,6 +534,7 @@ class PairEventAnnotator(
         ):
             return
 
+        self.mark_table_changed()
         fill_option = prefill_class(self.class_option_rb)
         rows = self.neighborhood_rows()
         self.df_relative.loc[rows, class_name] = fill_option
@@ -661,10 +661,7 @@ class PairEventAnnotator(
     def extract_relevant_events(self):
         """List the pair event classes holding values for the current populations."""
 
-        try:
-            self.relative_class_choice_cb.disconnect()
-        except TypeError:
-            pass  # No connection to remove.
+        disconnect_slots(self.relative_class_choice_cb.currentIndexChanged)
 
         self.relative_class_choice_cb.clear()
 

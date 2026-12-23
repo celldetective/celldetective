@@ -7,7 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The fit and local background corrections take the camera black level, as the
+  model-free correction does: a division gives `(image - offset) / (background - offset)`,
+  and a subtraction is unchanged, so the field is only available for a division, or for
+  a model-free correction optimized for each frame. The offset defaults to 0 in the
+  interface, and also applies to a fit correction at measurement time. A local division by a background that
+  is not positive gives NaN.
+
 ### Changed
+- A list of preprocessing corrections runs in one progress window, as the process
+  panel does, instead of one per correction. The status names the step, and the top
+  bar shows the progress over the whole list.
+- Stack registration flattens the registration channel before the correlation, by
+  subtracting a Gaussian blur of 20 pixels. Uneven illumination, fixed to the camera,
+  made it underestimate the drift of faint structures. The shifts of existing workflows
+  can change slightly: set **Flatten** to `0` for the previous estimate. It adds to
+  the time per frame, about 0.75 s at 2048 px without downscaling.
 - A cell entering the field of view from the side has no first detection time
   (-1, still class 2). `status_firstdetection` says from which frame it is
   present. It is also left out of survival from the start of the movie, as it
@@ -64,6 +80,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profile, so a fix in one window now reaches the others. Along the way:
   - the event annotator lists numeric signals only;
   - in an untracked phenotype table, a cell is selected by its ID and frame.
+- napari correction viewers:
+  - closing a viewer with edits that were neither saved nor exported asks
+    first, in the segmentation viewer, the track viewer and the annotation
+    corrector. It asks instead of napari's own close confirmation, so there is
+    one question, whether the window is closed from its frame or from the
+    *File* menu; `viewer.close()` called from code closes without asking;
+  - a failure of the save and export buttons of these viewers is shown in a
+    message box, instead of only in the log;
+  - the event, interaction and phenotype annotators ask before closing with
+    annotations, or a class added or deleted, that were not saved;
+  - *Save the modified labels* writes only the frames edited since the last
+    save, by hand or from the panels, instead of rewriting and renumbering every
+    frame; the other frames keep the mask numbers the tables refer to. On a
+    position that already has tracks, it says which frames it will write and
+    saves only if accepted;
+  - exporting an annotation counts as saving that frame only: closing still
+    asks when other frames hold edits, and the next *Save the modified labels*
+    still writes the exported frame. An edit undone or redone after a save
+    counts as an edit;
+  - the annotation export reads regions as the *Threshold* tab does:
+    rectangles, polygons and ellipses in any shapes layer (the *ROIs* layer
+    included), carried on from earlier frames or drawn in 2D for every frame,
+    each exported as its bounding box. It used to read only rectangles drawn
+    on the current frame in a layer named `Shapes`;
+  - exporting corrected tracks says which event columns were computed before
+    the correction, and how many detections in the saved table were added
+    without measurements (a detection added, then removed, is not counted);
+  - track corrections can be undone, one at a time back to the last export,
+    with the new *Undo the last correction* button or Ctrl+Z;
+  - *Save the modified labels* keeps the number of every cell on the frames it
+    writes: only the pieces split off a merged label get new numbers, and a
+    removed cell leaves a gap. `auto_correct_masks` takes `keep_labels=True`
+    for this. Exported annotations are still renumbered from 1;
+  - an annotation crop smaller than 256 pixels is padded to exactly 256 (an
+    odd shortfall gave 257).
+  - the double-click question says what the click will do, including the two
+    cases that are not a propagation: label 0 removes the cell from that frame
+    on, and the cell's own track is split there;
+  - only one segmentation or track viewer can be open at a time: asking for
+    another, on the same position or not, says which one is open and brings it
+    to the front. Two viewers on a position could save over each other's
+    corrections. The annotation corrector is not concerned.
+- Image loading: a movie with both Z and time keeps its time points; each is
+  the maximum intensity projection of its slices (they were flattened into one
+  long time axis), with a warning. In a file with neither time nor Z, the
+  channels are read as frames when their number differs from the channels of
+  the experiment (the frames of a movie saved by tifffile without axes are
+  labelled channels), and kept as channels when it matches, however many (more
+  than 5 were always taken for time). Outside an experiment, the old rule
+  applies.
+- `tifffile` (>= 2024.8.30) and `dask` (>= 2024.8.0) are declared as
+  dependencies. They decide how every movie is read and were only installed
+  through other packages, at any version.
+- `load_frames` applies its `dtype` argument, which was accepted and ignored.
+  It now defaults to `None`, which keeps the type on disk, as before.
 
 - Events found from conditions on a bare `class` column write `t0`, as every
   other route does (it was `t`).
@@ -83,6 +154,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning.
 - `log_pairs.txt` now holds the warnings and errors of a pair run, not only its
   header lines.
+- A new installation on Python 3.10 or later crashed at startup: PyQt5 5.15.12, released on
+  2026-12-22, crashes as soon as an application starts. It is excluded, with the
+  PyQtWebEngine 5.15.8 released with it.
+- Windows: the software could crash without a message after the threshold segmentation
+  window, the measurement or pair annotators, or the measurement settings were closed. Qt
+  kept a pointer to some of their freed widgets, which Windows then read for its
+  accessibility tools.
+- Local background correction at measurement time: a cell enclosed by others, with no
+  surroundings to measure, gets NaN instead of stopping the measurement. A frame where the
+  correction leaves every cell NaN no longer keeps the values of an earlier measurement,
+  in any column measured in that channel. A custom measurement gives NaN for such a cell
+  rather than measuring its neighbours.
+- A fit background correction at measurement time also applies to the isotropic intensities
+  of integer movies, where it was rounded or wrapped around.
+- The isotropic intensities are measured without the local background corrections, which only
+  rescale the pixels inside the cells: a circle or a ring mixed corrected and raw pixels.
+- `intensity_radial_gradient` gives NaN for a mask whose pixels are all at its edge, such as a
+  single pixel, instead of stopping the measurement of the position.
+- `intensity_radial_gradient` and `intensity_center_of_mass_displacement_edge` count the sides
+  of a cell that touch its bounding box as edges, except where the border of the image cuts the
+  cell. They were ignored, which changed the values, and at times the sign of the gradient,
+  mostly for small or straight-sided cells. Measure again to update these columns.
+- Preprocessing:
+  - a cancelled or failed correction no longer leaves a truncated `Corrected_`
+    stack, nor loses the previous one: every stack is written through a temporary
+    file. A cancelled correction can leave this `.tif.tmp` file in the movie folder:
+    no movie prefix selects it, and it can be deleted;
+  - Submit warns before correcting a stack that a previous correction wrote, as
+    an empty movie prefix or the prefix `Corrected_` selects on a re-run, and shows
+    the name of the new stack. The correction runs only if accepted;
+  - the steps after the first read, position by position, the stack the first step
+    wrote, rather than any stack starting with `Corrected`. A model-free step of a
+    chain estimates its background once per well from all its positions, reading the
+    movie of a position the first step did not process, with a warning;
+  - wells with different numbers of positions: applying to all positions reaches
+    every position of every well, instead of raising an error or leaving positions
+    out silently;
+  - errors now stop the correction with a message, where they looked like success:
+    a threshold leaving no background pixel, which the fit answered with its
+    starting values and the model-free correction with a stack of NaN; a well whose
+    background could not be estimated, reported once the other wells are done;
+    an unknown operation or model; an offset above the fitted background over the whole
+    movie. In a list, the message says that the next steps were not run;
+  - a measurement with a fit background correction skips a frame whose background
+    cannot be fitted, with a warning naming the frame and channel, rather than dividing
+    by the starting values of the fit. The intensities of that channel are NaN in
+    that frame, including over the values of an earlier measurement, and the cells keep
+    their rows and their other measurements;
+  - a measurement with a fit background correction uses its **Downsample**, which it
+    ignored;
+  - **Add correction** on the **Local** tab of the measurements, which did nothing;
+  - a division by a fitted background that is not positive gives NaN there;
+  - the background fit leaves out the unknown (NaN) pixels of a frame, instead of failing;
+  - `correct_background_model` uses its `activation_protocol`, which it logged but
+    ignored;
+  - the plane fit honours `downsample`, which it ignored;
+  - `register_stacks` writes its shifts and log only when exporting, and the shifts
+    only once the stack is written.
+- `get_position_movie_path` picks the same movie on every file system when several
+  match the prefix: the first one by name.
+- Image loading: segmentation, measurements, tracking and the Qt viewers read
+  each frame and channel where the file stores it, as napari does. This fixes
+  movies stored channel by channel (Bio-Formats `DimensionOrder` `XYZTC`), Z
+  with time, RGB time-lapses (X and colours were swapped), multi-file OME-TIFF
+  sets (only the first file was read) and plain TIFFs with more pages than
+  pixels on a side (read as one frame).
+- Movies named `.tiff` or `.ome.tiff` are found. When several movies match the
+  prefix, the first in natural order is used everywhere, with a warning (the
+  file system chose, and the loops and the viewer could disagree).
+- Opening a compressed movie, or any OME-TIFF written by Bio-Formats, in napari
+  reads it frame by frame instead of loading it whole into memory.
+- A warning names what is not read: the other positions of a multi-position
+  file and the missing files of a multi-file set (read as zeros).
+- Segmentation stops with a clear error when a frame cannot be read, instead of
+  an `AttributeError`.
+- A TIFF whose OME metadata cannot be parsed is read page by page, as frames,
+  with a warning, instead of failing to open.
+- A plain TIFF written by tifffile with padding axes of size 1 (e.g.
+  `(1, 1, 834, Y, X, 1)`) is read as 834 frames instead of its first plane.
+- Micro-Manager NDTiff movies (single and multi-file, Magellan tiles, aborted
+  acquisitions) read the same pixels in the loops and in napari as in the
+  viewer: their planes are not stored in file order, and planes never
+  acquired are read as zeros, with a warning.
+- Opening a movie in the viewer when the experiment declares more channels
+  than the movie has shows a message giving both counts, instead of an
+  uncaught `TypeError`.
 - Event annotator: creating a new event class crashed (`AttributeError`).
 - Annotators (event, interaction, phenotype):
   - submitting a cell whose class the options do not show (NaN) marked it for
@@ -166,8 +323,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its first frame, could be left out of survival from its arrival. It is now an
   event at its arrival, a change faster than the time resolution, with a survival
   time of 0.
+- napari track viewer: a mask missing from the trajectory table was drawn with
+  the highest existing track ID, so it looked like part of that track and a
+  double-click on it moved that track's later masks. Untracked masks now get IDs
+  past every track in the table (`relabel_segmentation`).
+- napari track viewer: a double-click read the pixel next to the one clicked
+  about half the time, so near the edge of a mask it did nothing or picked the
+  neighbouring cell.
+- Annotation export from napari:
+  - a rectangle crossing the top or left edge of the frame exported an empty
+    or wrong crop, padded with zeros. Rectangles are clipped to the frame, and
+    one entirely outside it is skipped with a warning;
+  - a `Shapes` layer holding a polygon as well as rectangles failed to export.
+- *Plugins > Correct a segmentation annotation*: an image that cannot be opened
+  is reported in a message box instead of only in the console.
+
+- A movie whose dimensions tifffile cannot read no longer makes the stack
+  viewers and the measurement settings fail with a `TypeError`, and the batch
+  steps no longer use the frame count of the experiment for it: its pages are
+  counted as frames of the experiment's channels, as they are read, with a
+  warning. A file that cannot be opened is reported in a message box.
+- *Supported file formats* (reference): describes how Z-stacks over time, the
+  channel axis, RGB, Micro-Manager and multi-file sets are read, and the
+  warnings; it no longer says Micro-Manager stacks are deinterlaced, nor that
+  Bio-Formats exports read faster.
+- Segmentation with several threshold pipelines merges their masks without
+  StarDist. On an install without it, only the mask of the first pipeline was
+  kept, with a warning in the console. The objects are paired as StarDist
+  paired them, so masks merged with StarDist are unchanged.
 
 ### Removed
+- `celldetective.utils.experiment`: `relabel_segmentation`,
+  `relabel_segmentation_lazy`, `auto_correct_masks`, `load_tracking_data`,
+  `get_position_table`, `tracks_to_btrack`, `tracks_to_napari`,
+  `view_tracks_in_napari`, `control_tracking_table` and `_view_on_napari`,
+  unused copies of the functions in `celldetective.utils.mask_cleaning`,
+  `celldetective.utils.data_loaders`, `celldetective.utils.data_cleaning` and
+  `celldetective.napari.utils`; import them from there.
+  The `relabel_segmentation` copy still gave an untracked mask an existing track
+  ID.
 - `celldetective.measure.write_first_detection_class`, an unused copy of
   `celldetective.tracking.write_first_detection_class` with another convention.
 
